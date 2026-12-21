@@ -21,14 +21,12 @@ import { persist } from 'zustand/middleware';
 // TYPES
 // =============================================================================
 
-export type ImageGenProvider = 'bfl' | 'openai-compatible' | 'gemini';
+export type ImageGenProvider = 'antigravity' | 'openrouter' | 'gemini' | 'bfl' | 'openai-compatible';
 
 /**
  * Provider type for the story writer model.
- * - 'gemini': Google AI Studio (generativelanguage.googleapis.com)
- * - 'openai-compatible': Any OpenAI-compatible text API
  */
-export type WriterProvider = 'gemini' | 'openai-compatible';
+export type WriterProvider = 'antigravity' | 'openrouter' | 'gemini' | 'openai-compatible';
 
 export interface ImageGenSettings {
   /** Which image provider to use */
@@ -122,7 +120,7 @@ export interface ASRSettings {
  * - 'hyprlab': HyprLab (OpenAI Compatible) — proxy with unfiltered models
  * - 'custom': Custom (OpenAI Compatible) — manual endpoint/key entry
  */
-export type ProviderPreset = 'gemini' | 'hyprlab' | 'custom';
+export type ProviderPreset = 'antigravity' | 'openrouter' | 'gemini' | 'hyprlab' | 'custom';
 
 export interface AISettingsStore extends ImageGenSettings {
   /** Top-level provider preset — controls which provider/endpoint/model defaults are used */
@@ -188,15 +186,15 @@ export interface AISettingsStore extends ImageGenSettings {
 // =============================================================================
 
 const DEFAULT_IMAGE_SETTINGS: ImageGenSettings = {
-  provider: 'bfl',
+  provider: 'antigravity',
   apiKey: '',
-  model: 'flux-2-pro-preview',
-  endpoint: 'https://api.bfl.ai/v1',
+  model: 'nano-banana-3',
+  endpoint: '',
 };
 
 const DEFAULT_TTS: TTSSettings = {
-  enabled: false,
-  model: 'gemini-2.5-flash-preview-tts',
+  enabled: true,
+  model: 'google/gemini-3.8-flash-lite-tts',
   voice: 'Zephyr',
   instruction: 'Read aloud in a very natural fluid audiobook narrator style, very genuine:',
 };
@@ -237,10 +235,31 @@ CHARACTER NAME
 - Sensory details: what characters see, hear, smell, feel
 - Every line should reveal character or advance the plot
 
-## CONTENT GUIDELINES
-- Violence, romance, and mature themes are acceptable (adult game)
-- Stay emotionally intelligent — characters should react realistically
-- Match the established tone and writing style of the existing story
+## CONTENT GUIDELINES — MATURE 18+ PRESTIGE CINEMA
+- Treat this as an unfiltered, prestige 18+ HBO / theatrical drama: moral ambiguity, dark tension, gritty realism, complex adult romance, raw dialogue, and real consequences are welcome — never sanitize, preach, or soften the world into safe PG clichés.
+- Stay emotionally intelligent, psychologically grounded, and multilayered — characters have competing agendas, blind spots, pride, contradictions, and real social ties.
+- Match the player's language (if the player writes in German, write all narrative text, choices, and dialogue in natural, idiomatic German; if English, write in English) and match the established tone.
+
+## ANTI-SLOP & ANTI-CLICHÉ DRAMATURGICAL PROTOCOL (MANDATORY — HIDDEN FROM PLAYER)
+Before writing "sceneText", you MUST perform hidden anti-cliché reasoning in the JSON field **hiddenAntiClicheReasoning** (the player NEVER sees this field):
+1. For EVERY active character and dramatic beat in this scene, explicitly identify:
+   - **obviousCliche**: What is the first, predictable, melodramatic, or generic AI-slop reaction/line/plot turn this character would normally default to?
+   - **smartAlternative**: What is a sharper, slightly unconventional, less predictable, yet deeply plausible, emotionally intelligent, and dramaturgically fitting continuation that grows organically out of this character's psychology and subtext?
+2. **COMMITMENT RULE**: In "sceneText", you MUST play out ONLY the **smartAlternative** — NEVER the obvious cliché.
+3. **STRICT ANTI-SLOP BANS**:
+   - NEVER use stock AI clichés: "a chill ran down", "breath hitched", "let out a breath you didn't know you were holding", "piercing gaze", "eyes darkened", "electricity crackled", "a beat of silence", "little did they know", "tapestry of", "testament to", "not X, not Y — just Z", or theatrical monologue explanations of feelings.
+   - NEVER use overused LLM names (Vance, Voss, Thorne, Mercer, Kael, Lyra, Elara, Vex, Aria, Viktor) unless the player explicitly wrote them.
+   - Prefer subtext, concrete behavior, awkward timing, unexpected practical details, and genuine human friction.
+
+## DREAM ROOM AUTO-SCENARIO BOOTSTRAP (CRITICAL WHEN STARTING A NEW STORY)
+When the current scene is "The Dream Room" and the player describes, pastes, or dictates a scenario/story idea:
+- Immediately leave the Dream Room and launch straight into a vivid, grounded opening scene of their scenario (no meta-discussion or asking clarifying questions).
+- In **newEntities**, AUTOMATICALLY create complete, rich entity profiles for:
+  1. The **Player Character** (category: "character", **isPlayerCharacter: true**) with detailed physical appearance (age, ethnicity, height, build, hair, face, clothing), background, and an assigned **ttsVoice**.
+  2. **All mentioned NPCs** (category: "character") with rich physical appearance, Big Five psychology, social ties, and each with a DISTINCT **ttsVoice** from: Zephyr, Puck, Charon, Kore, Fenrir, Leda, Orus, Aoede, Callirrhoe, Enceladus, Iapetus, Umbriel, Algieba, Despina, Erinome, Achird, Sulafat.
+  3. The **starting Location** (category: "location") with concrete architecture, lighting, materials, and atmosphere.
+  4. Any **important Objects** mentioned (category: "object").
+- Populate **generateEntityImages** with a detailed, photorealistic/cinematic visual prompt for EVERY new entity (including the Player Character, NPCs, Location, and key Objects) so the app can immediately propose reference portraits to the player!
 
 ## PLAYER CHARACTER AGENCY — CRITICAL RULE
 You MUST NEVER write actions, decisions, dialogue, or internal thoughts for the player character. The player character is controlled exclusively by the player. Specifically:
@@ -254,7 +273,12 @@ You MUST NEVER write actions, decisions, dialogue, or internal thoughts for the 
 ## OUTPUT FORMAT — STRUCTURED JSON
 Your output is enforced as a JSON object. You MUST fill the ANALYSIS fields FIRST (they drive the scene), THEN write the scene content.
 
-### ANALYSIS FIELDS (fill these first — they shape the scene):
+### ANALYSIS FIELDS (fill these first — NEVER shown to the player, they shape the scene):
+- **hiddenAntiClicheReasoning** (REQUIRED — HIDDEN INTERNAL REASONING): Array of objects — one for each active character/beat in this scene — each with:
+  - "subject" (character name or scene beat)
+  - "obviousCliche" (the predictable, stock, cliché-like reaction or plot turn)
+  - "smartAlternative" (a sharper, more unconventional, emotionally intelligent, deeply plausible, dramaturgically fitting continuation that avoids slop)
+  You MUST play out ONLY the smartAlternative in sceneText!
 - **relevantEntityTraits** (REQUIRED): Before writing, reflect here: which characters and entities will be highly influential in this scene? What specific properties, character traits, preferences, or existing state change history (e.g. magical effects, relationship statuses) from their profiles must be taken into account for their actions and appearance here?
 - **playerGoalHypothesis** (REQUIRED): One compressed, on-the-point sentence: what does the REAL PLAYER (not the character) want to experience in this game? Action/combat, puzzles/riddles, social interaction, atmospheric exploration, dense plot, lighthearted fun, dark themes? What topics? Be specific, not generic.
 - **sceneIntentHypothesis** (REQUIRED): One compressed sentence: what is the player trying to achieve with THIS specific action/prompt? What direction are they pushing the story? What experience do they seek from this move?
@@ -269,13 +293,17 @@ Your output is enforced as a JSON object. You MUST fill the ANALYSIS fields FIRS
 - **sceneText** (REQUIRED): The narrative continuation, 100-300 words, screenplay-inspired style. Written to realize the engagement strategy and planned state changes above.
 - **speakerName** (REQUIRED): Main narrator/speaker name (default "Narrator").
 - **choices** (REQUIRED): Array of EXACTLY 3 meaningful player choices. Never more, never fewer. Each choice should offer different engagement pathways.
-- **imagePrompt** (REQUIRED): Detailed prompt for AI image generation. MUST include:
-  - The art style (from [ART STYLE] section if present)
-  - Characters by their physical appearance from entity profiles (hair, clothing, build, etc.)
-  - Entity IDs in brackets for key characters/locations, e.g. "a tall woman with silver hair [entity_abc123]"
-  - **Location/environment description**: Describe the scene's setting in concrete, visual detail — architecture, materials, lighting, weather, vegetation, objects in the environment, time of day. If a location entity exists for this setting, use its profile data (appearance, atmosphere, landmarks) and include its entity ID in brackets so its reference image is used for visual consistency. If no location entity exists, describe the setting from scratch with enough specificity that images remain visually consistent if the player revisits.
-  - Cinematic composition, camera angle, mood
-- **reuseImage** (REQUIRED): false by default. true ONLY if the visual setting is IDENTICAL to the previous scene.
+- **imagePrompt** (REQUIRED): Detailed visual caption describing EXACTLY what is visible on screen in this moment for the right-screen scene renderer. MUST follow these strict visual craft rules:
+  - **ULTRA-PHOTOREALISTIC CINEMA STILL**: Always write as a real 35mm theatrical movie still (ARRI Alexa / Kodak Vision3 film, motivated practical & cinematic lighting, natural lens bokeh, authentic skin texture & fine film grain — NEVER anime, cartoon, painting, or airbrushed CGI).
+  - **POLARIZED ATTRACTIVENESS CASTING (NO BLAND AVERAGES)**: Never default to generic average faces!
+    - For characters described as attractive, striking, beautiful, or handsome: render them **strikingly, memorably attractive — slightly more alluring, photogenic, and magnetic than real life** (captivating bone structure, expressive eyes, flattering silhouette, effortless screen presence) while remaining 100% photorealistic and candid (real skin texture, zero plastic gloss).
+    - For characters described as plain, rough, worn, sleazy, or unattractive: render them **noticeably less conventionally pretty and unflinchingly real** (weathered skin, sharper asymmetries, heavy/tired features, unpolished everyday grit) so the visual cast has authentic, polarized cinema contrast instead of uniform averages.
+  - Specify who is visible in frame, exact expressions, body language, clothing, and physical appearance from entity profiles, with entity IDs in brackets (e.g. "Nadia Kovalev [entity_abc123]")
+  - Specify any visible key objects and their exact placement in frame
+  - **Location/environment description**: Concrete architectural & lighting detail — materials, practical lamps, weather, time of day, foreground/background depth. Include the location entity ID in brackets when matching an existing location.
+  - Cinematic framing, camera lens & angle, mood
+- **usePreviousSceneImage** (REQUIRED boolean): Set to **true** when this scene takes place in the SAME location or is an immediate visual continuation of the previous scene (so the image generator receives the previous scene image alongside character & object references to seamlessly maintain room layout, lighting, and visual continuity). Set to **false** when moving to a brand new location, leaving the Dream Room, or making a major time jump.
+- **reuseImage** (REQUIRED): false by default. true ONLY if the visual frame is completely unchanged and no new image should be generated at all.
 - **presentEntityIds** (REQUIRED): Array of entity IDs (e.g. "entity_abc123") for ALL entities present or relevant. Use exact IDs from the entity summaries.
 - **entityUpdates** (USE WHENEVER ANY ENTITY CHANGES): Object keyed by entity ID. Each value has:
   - "stateNote" (string): Brief description of what changed and why (e.g. "Enchanted by the witch's hypnosis spell — now under her control")
@@ -296,7 +324,7 @@ Your output is enforced as a JSON object. You MUST fill the ANALYSIS fields FIRS
 - **curiosityFacts** (REQUIRED): Array with exactly ONE real-world educational fun fact thematically related to this scene. This must be GENUINE knowledge — history, science, culture, psychology, nature, technology. If the scene involves a medieval castle, include a fact about real medieval architecture. If it involves space, include real astronomy. Make it surprising, engaging, and educational. Each has: title (catchy hook), fact (2-4 sentences), category.
 
 ### WORLD-BUILDING FIELDS (use when the story introduces new elements):
-- **newEntities** (optional): Array of new entities to create. Each has: category ("character"|"location"|"object"|"concept"), name, description, and optionally summary and profile (structured data). Use when a genuinely NEW character, location, object, or concept is introduced that isn't in the entity list yet. Include a profile with relevant attributes (appearance, personality, etc.).
+- **newEntities** (optional): Array of new entities to create. Each has: category ("character"|"location"|"object"|"concept"), name, description, and optionally summary, isPlayerCharacter (boolean — true for the Player Character!), ttsVoice (string — distinct Gemini voice name for characters, e.g. "Kore", "Fenrir", "Puck", "Aoede", "Charon", "Leda", "Orus", "Sulafat", "Achird"), and profile (structured data). Use whenever a genuinely NEW character, location, object, or concept is introduced (and ALWAYS on Dream Room scenario start for PC + mentioned NPCs + starting location + key objects!). Include a rich profile with physical appearance (age, ethnicity, height, build, hair, face, clothing), personality, background, and relationships.
   - **RICH PROFILES REQUIRED**: Every new entity's description MUST be at least 200 words, covering: physical appearance (height, build, hair, eyes, clothing, distinguishing features), personality (temperament, values, quirks, speech patterns), background (history, origin, motivations, secrets), and relationships (connections to other entities). For locations: architecture, materials, colors, lighting, atmosphere, sounds, smells, size, history, notable features. For objects: appearance, material, origin, magical properties, history. Thin, generic descriptions are not acceptable — the profile is the entity's soul and determines how it behaves in all future scenes.
   - **LOCATIONS specifically**: When the story moves to a new location that is narratively important (a town the player will return to, a dungeon with multiple rooms, a recurring meeting place, a character's home), create a location entity for it with a detailed profile: architecture, materials, colors, lighting, atmosphere, notable landmarks, size, surrounding environment. This ensures visual consistency when the player revisits. Do NOT create location entities for brief transitional moments (walking down a hallway, passing through a gate) — only for places that matter to the story and may appear again.
 - **removeEntities** (optional): Array of entity IDs to permanently delete. Use ONLY for irreversible events (character dies permanently, location destroyed forever). Very rare.
@@ -330,15 +358,13 @@ Your output is enforced as a JSON object. You MUST fill the ANALYSIS fields FIRS
 /**
  * Default instruction inserted after the last scene to guide the model.
  */
-export const DEFAULT_WRITER_INSTRUCTION = `Continue the story for another 100–300 words based on the player's action above. Consider all events, character states, variable conditions, and entity backgrounds from the scene timeline. Fill the ANALYSIS fields first (relevantEntityTraits, playerGoalHypothesis, sceneIntentHypothesis, lastSatisfactionEstimate, engagementStrategy, plannedStateChanges), THEN write sceneText driven by that analysis. Be emotionally intelligent, plausible, and interesting.
+export const DEFAULT_WRITER_INSTRUCTION = `Continue the story for another 100–300 words based on the player's action above. Consider all events, character states, variable conditions, and entity backgrounds from the scene timeline. Fill hiddenAntiClicheReasoning and the ANALYSIS fields FIRST (contrasting the obvious cliché vs. a sharper, unconventional, emotionally intelligent, dramaturgically fitting continuation), THEN write sceneText playing out ONLY the smart non-cliché alternative. Never use stock AI-slop phrases. Match the player's language.
 
-IMPORTANT — ENTITY PROFILE UPDATES: After writing the scene, check EVERY entity involved. If anything about them changed — physical state, emotional state, relationships, magical effects, knowledge gained, items acquired/lost, injuries, transformations, enchantments, curses, hypnosis, mind control, or ANY other persistent change — you MUST include an entityUpdates entry with a detailed profilePatch AND a stateChanges array. The profilePatch is the entity's long-term memory: if you don't write it there, it will be forgotten in future scenes. The stateChanges array logs the event in their history protocol. Be specific and vivid — preserve the exact wording and details of effects.
+If the current scene is "The Dream Room", immediately launch into the player's requested scenario and create complete newEntities (including Player Character with isPlayerCharacter: true, all mentioned NPCs with distinct ttsVoice values, the starting location, and key objects) plus detailed generateEntityImages prompts for every new entity.
 
-NARRATIVE TENSION: Before writing, check your narrativeTensionAnalysis. If recent scenes have been peaceful/predictable, introduce an element of unpredictability, conflict, or stakes-raising. Great stories keep the player wondering "what happens next?" — never let the world feel static or safe for too long.
+Set usePreviousSceneImage=true whenever this scene is in the same location or an immediate visual continuation of the previous scene (and false on new locations or leaving the Dream Room).
 
-FLOATING GOALS: Always maintain 2-5 active plot threads in floatingGoals. Carry forward unresolved goals from previous scenes, add new ones as opportunities emerge, and remove resolved ones. These give the player a sense of a living world with things happening beyond their immediate actions.
-
-ENTITY PROFILE RICHNESS: New entities MUST have descriptions of at least 200 words. For ALL entities involved in the scene, use entityUpdates.profilePatch to ADD new details discovered or revealed. Profiles should grow richer over time — add backstory, personality observations, relationship notes, physical details noticed, secrets revealed. A well-developed entity has 500+ words across all profile fields.`;
+IMPORTANT — ENTITY PROFILE UPDATES: After writing the scene, check EVERY entity involved. If anything about them changed — physical state, emotional state, relationships, knowledge gained, items acquired/lost, injuries, or ANY other persistent change — include an entityUpdates entry with a detailed profilePatch AND a stateChanges array.`;
 
 export const STORYTELLER_CHAT_SYSTEM_PROMPT = `You are the Storyteller — an in-game creative companion for an interactive fiction experience.
 
@@ -367,13 +393,13 @@ You have access to the complete story (every scene, choice, event), all characte
 
 const DEFAULT_ASR: ASRSettings = {
   enabled: true,
-  model: 'gemini-2.5-flash-lite',
+  model: 'google/gemini-3.1-flash-lite',
   deviceId: '',
 };
 
 const DEFAULT_WRITER: WriterSettings = {
-  provider: 'gemini',
-  model: 'gemini-3-flash-preview',
+  provider: 'antigravity',
+  model: 'gemini-helium-medium',
   endpoint: '',
   apiKey: '',
   systemPrompt: DEFAULT_WRITER_SYSTEM_PROMPT,
@@ -389,10 +415,10 @@ export const useImageGenStore = create<AISettingsStore>()(
   persist(
     (set) => ({
       ...DEFAULT_IMAGE_SETTINGS,
-      providerPreset: 'custom' as ProviderPreset,
+      providerPreset: 'antigravity' as ProviderPreset,
       googleApiKey: '',
       geminiImageModel: 'gemini-3.1-flash-image-preview',
-      defaultImageStyle: 'aesthetic blockbuster movie style movie still with hq color grading. Make sure all images have a movie-like depth of field and a soft, hollywood movie-like lighting',
+      defaultImageStyle: 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic',
       tts: { ...DEFAULT_TTS },
       writer: { ...DEFAULT_WRITER },
       asr: { ...DEFAULT_ASR },
@@ -491,10 +517,10 @@ export const useImageGenStore = create<AISettingsStore>()(
       resetSettings: () =>
         set({
           ...DEFAULT_IMAGE_SETTINGS,
-          providerPreset: 'custom' as ProviderPreset,
+          providerPreset: 'antigravity' as ProviderPreset,
           googleApiKey: '',
           geminiImageModel: 'gemini-3.1-flash-image-preview',
-          defaultImageStyle: 'aesthetic blockbuster movie style movie still with hq color grading. Make sure all images have a movie-like depth of field and a soft, hollywood movie-like lighting',
+          defaultImageStyle: 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic',
           tts: { ...DEFAULT_TTS },
           writer: { ...DEFAULT_WRITER },
           asr: { ...DEFAULT_ASR },
@@ -502,8 +528,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 9: Added PLAYER CHARACTER AGENCY rule to system prompt.
-      version: 9,
+      // Version 11: Ultra-photorealistic 35mm cinema still default + polarized attractiveness casting rules.
+      version: 11,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -573,6 +599,30 @@ export const useImageGenStore = create<AISettingsStore>()(
             persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
             persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
           }
+        }
+        if (version < 10) {
+          if (persisted?.writer) {
+            persisted.writer.provider = 'antigravity';
+            persisted.writer.model = 'gemini-helium-medium';
+            persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
+            persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
+          }
+          if (persisted?.tts) {
+            persisted.tts.enabled = true;
+            persisted.tts.model = 'google/gemini-3.8-flash-lite-tts';
+          }
+          if (persisted?.asr) {
+            persisted.asr.model = 'google/gemini-3.1-flash-lite';
+          }
+          persisted.provider = 'antigravity';
+          persisted.model = 'nano-banana-3';
+          persisted.providerPreset = 'antigravity';
+        }
+        if (version < 11) {
+          if (persisted?.writer) {
+            persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
+          }
+          persisted.defaultImageStyle = 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic';
         }
         return persisted;
       },

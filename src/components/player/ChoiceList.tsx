@@ -92,7 +92,11 @@ function ChoiceButton({ choice, onSelect }: ChoiceButtonProps) {
       </span>
 
       {/* Label */}
-      <span className="flex-1">{choice.label}</span>
+      <span className="flex-1">
+        {typeof choice.label === 'string'
+          ? choice.label
+          : String((choice.label as any)?.text || (choice.label as any)?.label || 'Continue')}
+      </span>
 
       {/* Locked indicator */}
       {isLocked && choice.lockedReason && (

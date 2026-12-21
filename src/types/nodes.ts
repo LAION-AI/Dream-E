@@ -216,6 +216,11 @@ export interface SceneNode extends BaseNode {
      */
     backgroundImage?: string;
 
+    /** Future video-generation hooks: optional start/end keyframes and short clip URL */
+    startFrameImage?: string;
+    endFrameImage?: string;
+    videoClipUrl?: string;
+
     /**
      * Background music that plays during this scene.
      * References an asset ID from the asset manager.

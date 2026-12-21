@@ -1128,7 +1128,7 @@ const COWRITE_NODE_TYPES = new Set(['storyRoot', 'plot', 'act', 'cowriteScene', 
 const COWRITE_ASSET_FIELDS = ['image', 'voiceoverAudio', 'backgroundMusic'] as const;
 
 /** Fields on Entity that hold large binary assets */
-const ENTITY_ASSET_FIELDS = ['referenceImage', 'referenceVoice', 'defaultMusic'] as const;
+const ENTITY_ASSET_FIELDS = ['referenceImage', 'styleSheetImage', 'referenceVoice', 'defaultMusic'] as const;
 
 /**
  * Set of all field names that hold binary asset data.

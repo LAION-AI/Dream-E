@@ -19,6 +19,7 @@ import { Send, Loader2, Mic, MicOff, StickyNote, ImagePlus, X } from 'lucide-rea
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { useProjectStore } from '@/stores/useProjectStore';
 import { Modal } from '@components/common';
+import { transcribeAudioBlob, pickSupportedAudioMime } from '@/services/asrService';
 
 // =============================================================================
 // TYPES
@@ -47,6 +48,7 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
 
   // ── Mic / ASR state ──
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
+  const [asrError, setAsrError] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
@@ -119,10 +121,10 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
    */
   const startRecording = useCallback(async () => {
     try {
+      setAsrError(null);
       const settings = useImageGenStore.getState();
       const deviceId = settings.asr?.deviceId || '';
 
-      // Build audio constraints — use specific device if configured
       const audio: boolean | MediaTrackConstraints = deviceId
         ? { deviceId: { exact: deviceId } }
         : true;
@@ -130,13 +132,7 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
       const stream = await navigator.mediaDevices.getUserMedia({ audio });
       streamRef.current = stream;
 
-      // Prefer webm/opus, fall back to whatever the browser supports
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/webm')
-          ? 'audio/webm'
-          : 'audio/mp4';
-
+      const mimeType = pickSupportedAudioMime();
       const recorder = new MediaRecorder(stream, { mimeType });
       mediaRecorderRef.current = recorder;
       chunksRef.current = [];
@@ -146,7 +142,6 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
       };
 
       recorder.onstop = () => {
-        // Build blob and send to transcription endpoint
         const blob = new Blob(chunksRef.current, { type: mimeType });
         if (blob.size < 100) {
           console.warn('[ASR] Recording too short or empty, skipping transcription');
@@ -156,11 +151,11 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
         transcribeAudio(blob, mimeType);
       };
 
-      // Use timeslice to collect data periodically (more reliable than waiting for stop)
-      recorder.start(500);
+      recorder.start(400);
       setRecordingState('recording');
     } catch (err) {
       console.error('[ASR] Failed to start recording:', err);
+      setAsrError('Microphone unavailable or permission denied.');
       setRecordingState('idle');
     }
   }, []);
@@ -172,7 +167,6 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
-    // Stop the microphone stream
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -181,72 +175,28 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
   }, []);
 
   /**
-   * Convert a Blob to a base64 string using FileReader (reliable for large blobs).
-   */
-  const blobToBase64 = (blob: Blob): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const dataUrl = reader.result as string;
-        // Strip the "data:audio/webm;base64," prefix to get raw base64
-        const base64 = dataUrl.split(',')[1] || '';
-        resolve(base64);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-  };
-
-  /**
-   * Send recorded audio to the server for transcription via Gemini.
+   * Send recorded audio to the authenticated server endpoint (`/api/v2/ai/transcribe-audio`).
    */
   const transcribeAudio = async (blob: Blob, mimeType: string) => {
     try {
-      const settings = useImageGenStore.getState();
-      const googleApiKey = settings.googleApiKey;
-      const hyprLabApiKey = settings.apiKey; // main provider key (HyprLab)
-      const model = settings.asr?.model || 'gemini-2.5-flash-lite';
-
-      if (!googleApiKey && !hyprLabApiKey) {
-        console.error('[ASR] No API key configured for ASR. Set a Google or HyprLab key in AI Settings.');
-        setRecordingState('idle');
-        return;
-      }
-
-      console.log(`[ASR] Sending ${(blob.size / 1024).toFixed(1)}KB audio (${mimeType}) to ${model}`);
-
-      // Convert blob to base64 via FileReader (reliable for large blobs)
-      const base64 = await blobToBase64(blob);
-
-      const response = await fetch('/api/transcribe-audio', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioData: base64,
-          mimeType: mimeType.split(';')[0], // strip codecs param
-          googleApiKey,
-          hyprLabApiKey,
-          model,
-        }),
-      });
-
-      const data = await response.json();
-      if (data.error) {
-        console.error('[ASR] Transcription error:', data.error);
-      } else if (data.noSpeech) {
-        console.log('[ASR] No speech detected in recording');
-      } else if (data.transcript) {
-        console.log(`[ASR] Transcribed: "${data.transcript.slice(0, 80)}..."`);
-        // Append transcript to existing text (with space separator)
+      console.log(`[ASR] Transcribing ${(blob.size / 1024).toFixed(1)}KB audio (${mimeType})...`);
+      const result = await transcribeAudioBlob(blob, mimeType);
+      if (result.error) {
+        console.error('[ASR] Transcription error:', result.error);
+        setAsrError(result.error);
+      } else if (result.noSpeech) {
+        console.log('[ASR] No speech detected');
+      } else if (result.transcript) {
+        console.log(`[ASR] Transcribed: "${result.transcript.slice(0, 80)}..."`);
+        setAsrError(null);
         setText((prev) => {
           const separator = prev.trim() ? ' ' : '';
-          return prev + separator + data.transcript;
+          return prev + separator + result.transcript;
         });
-      } else {
-        console.warn('[ASR] Empty response from server');
       }
     } catch (err) {
       console.error('[ASR] Transcription request failed:', err);
+      setAsrError('Transcription request failed.');
     } finally {
       setRecordingState('idle');
     }
@@ -435,8 +385,11 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
         <div className="absolute -top-1 left-0 right-0 h-0.5 bg-gradient-to-r from-red-500 via-red-400 to-red-500 rounded-full animate-pulse" />
       )}
 
-      <p className="text-[10px] text-white/20 mt-1 text-center">
-        Open World Mode — describe what you want to do
+      {asrError && (
+        <p className="text-[11px] text-red-400 mt-1 text-center">{asrError}</p>
+      )}
+      <p className="text-[10px] text-white/30 mt-1 text-center">
+        Open World Mode — type, paste a scenario, or tap the mic to speak
       </p>
 
       {/* ── Notes Modal ── */}

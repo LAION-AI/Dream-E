@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '@components/common/Modal';
 import { useImageGenStore } from '@/stores/useImageGenStore';
+import { authFetch } from '@services/authService';
 
 // =============================================================================
 // TYPES
@@ -166,24 +167,16 @@ export default function TTSGenerationOverlay({
       return;
     }
 
-    if (!store.googleApiKey && !store.apiKey) {
-      setError('An API key is required for TTS. Set Google API Key or provider key in AI Settings.');
-      return;
-    }
-
     setIsGenerating(true);
     setError(null);
     setResultAudio(null);
 
     try {
-      const res = await fetch('/api/generate-tts', {
+      const res = await authFetch('/api/v2/ai/generate-tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: text.trim(),
-          googleApiKey: store.googleApiKey || '',
-          hyprLabApiKey: store.apiKey || '',
-          model,
           voice,
           instruction: voiceInstruction.trim(),
         }),

@@ -18,6 +18,7 @@
 import { buildOpenWorldContext } from './openWorldContext';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { blobUrlToBase64, registerBlob } from '@/utils/blobCache';
+import { ensureAssetBlobUrl } from '@/db/projectsDB';
 import { authFetch } from '@services/authService';
 import type { Project, Entity } from '@/types';
 import type { GameSession } from '@/types';
@@ -43,18 +44,35 @@ export interface EntityUpdate {
   stateChanges?: string[];
 }
 
+export interface NewEntitySpec {
+  category: string;
+  name: string;
+  description: string;
+  summary?: string;
+  isPlayerCharacter?: boolean;
+  ttsVoice?: string;
+  profile?: Record<string, unknown>;
+}
+
+export interface LabeledReferenceImage {
+  dataUrl: string;
+  label: string;
+}
+
 export interface OpenWorldResult {
   sceneText: string;
   speakerName?: string;
   choices: string[];
   imageDataUrl?: string;
+  imagePrompt?: string;
+  usePreviousSceneImage?: boolean;
   variableChanges?: Record<string, unknown>;
   /** The exact text of the player's action that triggered this scene */
   playerAction?: string;
   /** IDs of entities present/relevant in this scene */
   presentEntityIds?: string[];
   /** New entities created by the AI in this scene */
-  newEntities?: Array<{ category: string, name: string, description: string, summary?: string, profile?: Record<string, unknown> }>;
+  newEntities?: NewEntitySpec[];
   /** Entity IDs to remove permanently */
   removeEntities?: string[];
   /** Entity IDs to link to the new scene */
@@ -94,9 +112,11 @@ interface OWMetadata {
   choices?: string[];
   imagePrompt?: string;
   reuseImage?: boolean;
+  usePreviousSceneImage?: boolean;
+  hiddenAntiClicheReasoning?: unknown;
   variableChanges?: Record<string, unknown>;
   presentEntityIds?: string[];
-  newEntities?: Array<{ category: string, name: string, description: string, summary?: string, profile?: Record<string, unknown> }>;
+  newEntities?: NewEntitySpec[];
   removeEntities?: string[];
   entityLinks?: string[];
   newVariables?: Array<{ name: string, type: string, defaultValue: any, description?: string }>;
@@ -121,6 +141,26 @@ interface OWMetadata {
 // =============================================================================
 // RESPONSE PARSER
 // =============================================================================
+
+/**
+ * Coerce arbitrary LLM choice entries (string OR {id, text} / {label} objects) into clean strings.
+ * Prevents React "Objects are not valid as a React child" crashes in the Editor & Player!
+ */
+function normalizeChoiceText(c: unknown): string {
+  if (typeof c === 'string') return c.trim();
+  if (c && typeof c === 'object') {
+    const obj = c as Record<string, unknown>;
+    const candidate = obj.text ?? obj.label ?? obj.title ?? obj.action ?? obj.description;
+    if (typeof candidate === 'string') return candidate.trim();
+  }
+  return '';
+}
+
+function normalizeChoiceList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw.map(normalizeChoiceText).filter((s) => s.length > 0);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
 
 /**
  * Attempt to fix common JSON issues that LLMs produce:
@@ -212,12 +252,15 @@ function parseOpenWorldResponse(
     // Strip entity ID brackets (e.g. [entity_abc123]) from the display text.
     // The LLM uses these internally to reference entities in imagePrompt, but
     // they should not appear in the narrative text shown to the player.
-    const sceneText = (parsed.sceneText as string).replace(/\s*\[entity_[^\]]+\]/g, '');
+    const sceneText = (typeof parsed.sceneText === 'string' ? parsed.sceneText : String(parsed.sceneText))
+      .replace(/\s*\[entity_[^\]]+\]/g, '');
     const metadata: OWMetadata = {
-      speakerName: parsed.speakerName,
-      choices: parsed.choices,
-      imagePrompt: parsed.imagePrompt,
+      speakerName: typeof parsed.speakerName === 'string' ? parsed.speakerName : 'Narrator',
+      choices: normalizeChoiceList(parsed.choices),
+      imagePrompt: typeof parsed.imagePrompt === 'string' ? parsed.imagePrompt : undefined,
       reuseImage: parsed.reuseImage,
+      usePreviousSceneImage: parsed.usePreviousSceneImage,
+      hiddenAntiClicheReasoning: parsed.hiddenAntiClicheReasoning,
       variableChanges: parsed.variableChanges,
       presentEntityIds: parsed.presentEntityIds,
       newEntities: parsed.newEntities,
@@ -227,7 +270,7 @@ function parseOpenWorldResponse(
       generateEntityImages: parsed.generateEntityImages,
       generateVoiceover: parsed.generateVoiceover,
       entityUpdates: parsed.entityUpdates,
-      sceneSummary: parsed.sceneSummary,
+      sceneSummary: typeof parsed.sceneSummary === 'string' ? parsed.sceneSummary : undefined,
       musicQuery: parsed.musicQuery,
       narrativeTensionAnalysis: parsed.narrativeTensionAnalysis,
       floatingGoals: parsed.floatingGoals,
@@ -279,7 +322,8 @@ const MAX_IMAGE_RETRIES = 3;
 async function generateImage(
   prompt: string,
   onStatus: (status: OpenWorldStatus) => void,
-  referenceImages: string[] = []
+  referenceImages: Array<string | LabeledReferenceImage> = [],
+  previousSceneImage?: string | null
 ): Promise<string | undefined> {
   const settings = useImageGenStore.getState();
 
@@ -287,16 +331,7 @@ async function generateImage(
   const styleTag = settings.defaultImageStyle?.trim();
   const fullPrompt = styleTag ? `${prompt}. Style: ${styleTag}` : prompt;
 
-  // Check that we have at least one configured provider
-  const hasApiKey = settings.provider === 'gemini'
-    ? !!settings.googleApiKey
-    : !!settings.apiKey;
-  if (!hasApiKey) {
-    console.warn('[OpenWorld] No API key configured for image provider:', settings.provider);
-    onStatus({ phase: 'error', detail: `No API key set for ${settings.provider}. Configure in AI Settings.` });
-    return undefined;
-  }
-
+  // Server-managed AI routing handles Antigravity Subscription, OpenRouter, and Gemini keys.
   const genStart = Date.now();
 
   for (let attempt = 1; attempt <= MAX_IMAGE_RETRIES; attempt++) {
@@ -304,8 +339,8 @@ async function generateImage(
     onStatus({
       phase: 'generating_image',
       detail: attempt === 1
-        ? `Generating scene image (${settings.provider}, ${settings.model || 'default'})...`
-        : `Retry ${attempt}/${MAX_IMAGE_RETRIES} (${settings.provider})...`,
+        ? `Generating scene image (${referenceImages.length} refs${previousSceneImage ? ' + prev scene' : ''})...`
+        : `Retry ${attempt}/${MAX_IMAGE_RETRIES}...`,
       attempt,
     });
 
@@ -317,7 +352,9 @@ async function generateImage(
           prompt: attempt === 1 ? fullPrompt : simplifyPrompt(fullPrompt, attempt),
           width: 1280,
           height: 720,
+          mode: 'scene',
           referenceImages,
+          previousSceneImage: previousSceneImage || undefined,
         }),
       });
 
@@ -771,8 +808,8 @@ export function generateOpenWorldScene(
         console.log('[OpenWorld] Using fallback image prompt (AI did not provide imagePrompt)');
       }
 
-      // ── Validate and enforce exactly 3 choices ──────────────────
-      let choices = metadata.choices || [];
+      // ── Validate and enforce exactly 3 clean string choices ──────
+      let choices = (metadata.choices || []).map(normalizeChoiceText).filter((s) => s.length > 0);
       if (choices.length < 3) {
         console.warn(`[OpenWorld] Only ${choices.length} choices returned, padding to 3`);
         const fallbackChoices = ['Look around carefully', 'Continue forward', 'Consider your options'];
@@ -806,6 +843,8 @@ export function generateOpenWorldScene(
         speakerName: metadata.speakerName || 'Narrator',
         choices,
         imageDataUrl: shouldReuseImage ? currentSceneImage : undefined,
+        imagePrompt,
+        usePreviousSceneImage: metadata.usePreviousSceneImage,
         variableChanges: metadata.variableChanges,
         presentEntityIds: metadata.presentEntityIds,
         newEntities: metadata.newEntities,
@@ -838,11 +877,8 @@ export function generateOpenWorldScene(
 
       if (!shouldReuseImage && onEntityImageReady) {
         const imgSettings = useImageGenStore.getState();
-        const hasImgKey = imgSettings.provider === 'gemini'
-          ? !!imgSettings.googleApiKey
-          : !!imgSettings.apiKey;
-
-        if (hasImgKey) {
+        // Server handles Antigravity / OpenRouter / Gemini keys directly
+        if (true) {
           // Collect all entity IDs that should be in this scene
           const allSceneEntityIds = new Set<string>([
             ...(metadata.presentEntityIds || []),
@@ -855,7 +891,9 @@ export function generateOpenWorldScene(
           for (const eid of allSceneEntityIds) {
             const entity = project.entities?.find(e => e.id === eid);
             if (!entity) continue;
-            if (entity.referenceImage) continue; // already has one
+            // Never auto-generate portraits for abstract concepts, and never overwrite an existing ref (even an asset: ref!)
+            if (entity.category === 'concept') continue;
+            if (entity.referenceImage && entity.referenceImage.trim().length > 0) continue;
 
             // Use the AI's prompt from generateEntityImages if provided,
             // otherwise build one from the entity's profile
@@ -919,8 +957,9 @@ export function generateOpenWorldScene(
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
                     prompt: fullPrompt,
-                    width: 512,
-                    height: 512,
+                    width: 768,
+                    height: 1024,
+                    mode: entity.category === 'character' ? 'portrait' : 'scene',
                     referenceImages: refImgsForPortrait,
                   }),
                 });
@@ -982,20 +1021,53 @@ export function generateOpenWorldScene(
         }
       }
 
-      // ── Step 5: Generate image in background (non-blocking) ──────
-      // Always generate unless AI explicitly set reuseImage=true with a valid current image
+      // ── Step 5: Generate right-screen scene image with character portraits,
+      //            character style sheets, object/location refs & optional previous scene ──
       if (!shouldReuseImage && imagePrompt) {
-        // Collect entity reference images for Gemini visual consistency.
-        // Use BOTH the current scene's linked entities AND the new scene's presentEntityIds
-        // to maximize visual consistency across scene transitions.
-        //
-        // IMPORTANT: After memory optimization, entity.referenceImage may be a blob URL
-        // instead of a base64 data URL. The image generation API requires base64 data URLs,
-        // so we must resolve blob URLs back to base64 before sending.
-        const rawRefImages: string[] = [];
+        const rawLabeledRefs: Array<{ src: string; label: string }> = [];
         const seenIds = new Set<string>();
 
-        // From the current scene's linked entities
+        const addEntityRefs = (eid: string) => {
+          if (seenIds.has(eid)) return;
+          seenIds.add(eid);
+          const entity = project.entities?.find(e => e.id === eid);
+          const catLabel = entity?.category === 'character'
+            ? (entity.isPlayerCharacter ? 'Player Character' : 'Character')
+            : entity?.category === 'location'
+              ? 'Location'
+              : entity?.category === 'object'
+                ? 'Object'
+                : 'Entity';
+          const name = entity?.name || eid;
+
+          // 1) Portrait / main reference image
+          if (newlyGeneratedRefImages.has(eid)) {
+            rawLabeledRefs.push({
+              src: newlyGeneratedRefImages.get(eid)!,
+              label: `${catLabel} Portrait Reference: ${name}`,
+            });
+          } else if (entity?.referenceImage) {
+            rawLabeledRefs.push({
+              src: entity.referenceImage,
+              label: `${catLabel} Portrait Reference: ${name}`,
+            });
+          }
+
+          // 2) Character Style Sheet (multi-angle turnaround showing full body build & outfit)
+          if (entity?.styleSheetImage) {
+            rawLabeledRefs.push({
+              src: entity.styleSheetImage,
+              label: `${catLabel} Style Sheet / Full-Body Turnaround: ${name}`,
+            });
+          }
+        };
+
+        // Prioritize the NEW scene's presentEntityIds first
+        if (metadata.presentEntityIds) {
+          for (const eid of metadata.presentEntityIds) addEntityRefs(eid);
+        }
+
+        // Also include entities linked to current scene if continuing in the same setting
         const currentNode = project.nodes.find(n => n.id === session.currentNodeId);
         const nodeData = currentNode?.data as Record<string, unknown> | undefined;
         const currentLinkedIds = [
@@ -1004,96 +1076,60 @@ export function generateOpenWorldScene(
           ...((nodeData?.linkedObjects as string[]) || []),
           ...((nodeData?.linkedConcepts as string[]) || []),
         ];
-        for (const eid of currentLinkedIds) {
-          if (seenIds.has(eid)) continue;
-          seenIds.add(eid);
-          const entity = project.entities?.find(e => e.id === eid);
-          // Check newly generated images first, then existing ones
-          if (newlyGeneratedRefImages.has(eid)) {
-            rawRefImages.push(newlyGeneratedRefImages.get(eid)!);
-          } else if (entity?.referenceImage) {
-            rawRefImages.push(entity.referenceImage);
-          }
+        if (metadata.usePreviousSceneImage !== false) {
+          for (const eid of currentLinkedIds) addEntityRefs(eid);
         }
 
-        // Also from the NEW scene's presentEntityIds (the AI told us who's in the next scene)
-        if (metadata.presentEntityIds) {
-          for (const eid of metadata.presentEntityIds) {
-            if (seenIds.has(eid)) continue;
-            seenIds.add(eid);
-            const entity = project.entities?.find(e => e.id === eid);
-            if (newlyGeneratedRefImages.has(eid)) {
-              rawRefImages.push(newlyGeneratedRefImages.get(eid)!);
-            } else if (entity?.referenceImage) {
-              rawRefImages.push(entity.referenceImage);
-            }
-          }
-        }
-
-        // ── Resolve blob URLs to base64 data URLs ─────────────────
-        // After asset offloading, referenceImage fields hold blob URLs (~50 bytes)
-        // instead of base64 data URLs. The image gen API needs actual base64 data.
-        //
-        // ROBUSTNESS: If blobUrlToBase64 fails (blob GC'd by browser), we retry
-        // once after a short delay — the browser may need time to recover the blob
-        // from its internal storage.
-        const refImages: string[] = [];
-        for (const img of rawRefImages) {
-          if (img.startsWith('data:')) {
-            // Already a base64 data URL — use directly
-            refImages.push(img);
-          } else if (img.startsWith('blob:')) {
-            // Blob URL — convert back to base64 from the cached Blob
+        const resolveToDataUrl = async (img: string): Promise<string | null> => {
+          if (!img) return null;
+          if (img.startsWith('data:image/')) return img;
+          if (img.startsWith('blob:')) {
             let base64 = await blobUrlToBase64(img);
             if (!base64) {
-              // Retry once after 100ms — blob may be recoverable
               await new Promise(r => setTimeout(r, 100));
               base64 = await blobUrlToBase64(img);
             }
-            if (base64) {
-              refImages.push(base64);
-            } else {
-              console.warn(`[OpenWorld] REF IMAGE LOST: blob URL could not be resolved after retry: ${img.slice(0, 60)}`);
+            return base64 || null;
+          }
+          // Lazy `asset:<id>` reference — resolve via IndexedDB cache first, server fallback second!
+          if (img.startsWith('asset:')) {
+            const blobUrl = await ensureAssetBlobUrl(img, project.id);
+            if (blobUrl) {
+              const base64 = await blobUrlToBase64(blobUrl);
+              if (base64) return base64;
             }
           }
-          // Other URLs (http/https) are ignored — API needs base64
-        }
+          return null;
+        };
 
-        // ── Detailed diagnostic logging for every attempt ─────
-        // Always log entity-by-entity status so we can see exactly what's happening
-        console.group('[OpenWorld] Reference Image Diagnostics');
-        console.log(`Entities checked: ${seenIds.size}`);
-        for (const eid of seenIds) {
-          const entity = project.entities?.find(e => e.id === eid);
-          if (entity) {
-            const refImg = entity.referenceImage;
-            const status = !refImg ? 'NO IMAGE'
-              : refImg === '' ? 'EMPTY STRING'
-              : refImg.startsWith('data:') ? `BASE64 (${Math.round(refImg.length / 1024)}KB)`
-              : refImg.startsWith('blob:') ? `BLOB URL`
-              : `OTHER: ${refImg.slice(0, 30)}`;
-            console.log(`  ${entity.name} [${eid.slice(0, 12)}...]: ${status}`);
+        const refImages: LabeledReferenceImage[] = [];
+        for (const item of rawLabeledRefs) {
+          const dataUrl = await resolveToDataUrl(item.src);
+          if (dataUrl) {
+            refImages.push({ dataUrl, label: item.label });
+          } else {
+            console.warn(`[OpenWorld] Ref image skipped (unresolvable): ${item.label}`);
           }
         }
-        console.log(`Raw ref images collected: ${rawRefImages.length}`);
-        console.log(`Successfully resolved to base64: ${refImages.length}`);
-        if (refImages.length > 0) {
-          const totalKB = refImages.reduce((sum, img) => sum + Math.round(img.length / 1024), 0);
-          console.log(`Total ref image payload: ${totalKB}KB (${refImages.length} images)`);
+
+        // Optional previous scene image for seamless visual continuity
+        // Only send when AI explicitly marked usePreviousSceneImage=true AND current image is not /dreamroom.jpg
+        let prevSceneBase64: string | null = null;
+        const isDreamRoomStart = currentSceneImage?.includes('dreamroom');
+        if (metadata.usePreviousSceneImage === true && currentSceneImage && !isDreamRoomStart) {
+          prevSceneBase64 = await resolveToDataUrl(currentSceneImage);
+          if (prevSceneBase64) {
+            console.log('[OpenWorld] Including previous scene image for visual continuity');
+          }
         }
-        if (rawRefImages.length > refImages.length) {
-          console.warn(`DROPPED ${rawRefImages.length - refImages.length} reference images (blob→base64 conversion failed)`);
-        }
-        console.groupEnd();
 
         const imgStart = Date.now();
-        const imgSettings = useImageGenStore.getState();
         onStatus({
           phase: 'generating_image',
-          detail: `Generating scene image (${imgSettings.provider}, ${imgSettings.model || 'default'})...`,
+          detail: `Generating scene image (${refImages.length} refs${prevSceneBase64 ? ' + prev scene' : ''})...`,
         });
 
-        generateImage(imagePrompt, onStatus, refImages).then((url) => {
+        generateImage(imagePrompt, onStatus, refImages, prevSceneBase64).then((url) => {
           const imgMs = Date.now() - imgStart;
           if (url && onImageReady) {
             const totalMs = Date.now() - pipelineStart;

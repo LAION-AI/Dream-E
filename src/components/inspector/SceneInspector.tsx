@@ -764,7 +764,11 @@ function ChoiceEditor({ choice, index, onUpdate, onDelete }: ChoiceEditorProps) 
         </span>
         <input
           type="text"
-          value={choice.label}
+          value={
+            typeof choice.label === 'string'
+              ? choice.label
+              : String((choice.label as any)?.text || (choice.label as any)?.label || '')
+          }
           onChange={(e) => onUpdate({ label: e.target.value })}
           onClick={(e) => e.stopPropagation()}
           className="flex-1 bg-transparent text-sm text-editor-text focus:outline-none focus:bg-editor-bg px-2 py-1 rounded"

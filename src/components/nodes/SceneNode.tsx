@@ -29,6 +29,7 @@ import React, { memo, useRef, useState, useEffect } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { Film, Image as ImageIcon } from 'lucide-react';
 import { getThumbnail, onThumbnailReady } from '@/utils/thumbnailCache';
+import { ensureAssetBlobUrl } from '@/db/projectsDB';
 import { useProjectStore } from '@/stores/useProjectStore';
 
 /**
@@ -57,7 +58,7 @@ interface SceneNodeData {
 // offscreen or unmounts).
 // =============================================================================
 
-const MAX_VISIBLE_THUMBS = 10;
+const MAX_VISIBLE_THUMBS = 4;
 
 /** Set of node component instance IDs that currently hold a thumbnail slot. */
 const activeThumbSlots = new Set<number>();
@@ -163,28 +164,36 @@ function LazyNodeImage({ src }: { src: string }) {
   }, []);
 
   // ── Thumbnail loading: only when visible AND a slot is available ──
+  // Also lazily resolves `asset:<id>` references on-demand so 1,000+ node graphs
+  // never load offscreen images into RAM!
   useEffect(() => {
     if (!isVisible || !src) return;
 
     const instanceId = instanceIdRef.current;
-
-    // Try to acquire a slot — if all 10 are taken, skip (show placeholder)
     if (!acquireThumbSlot(instanceId)) return;
 
-    // Try synchronous cache hit first
-    const cached = getThumbnail(src);
-    if (cached) {
-      setThumbUrl(cached);
-      return;
+    let cancelled = false;
+    const loadFromResolved = (resolvedSrc: string) => {
+      if (cancelled || !mountedRef.current || !resolvedSrc) return;
+      const cached = getThumbnail(resolvedSrc);
+      if (cached) {
+        setThumbUrl(cached);
+        return;
+      }
+      onThumbnailReady(resolvedSrc, (url) => {
+        if (!cancelled && mountedRef.current) {
+          setThumbUrl(url);
+        }
+      });
+    };
+
+    if (src.startsWith('asset:')) {
+      ensureAssetBlobUrl(src).then(loadFromResolved);
+    } else {
+      loadFromResolved(src);
     }
 
-    // Register callback for async generation. Guard with mountedRef to
-    // prevent setState on an unmounted component.
-    onThumbnailReady(src, (url) => {
-      if (mountedRef.current) {
-        setThumbUrl(url);
-      }
-    });
+    return () => { cancelled = true; };
   }, [isVisible, src]);
 
   // B1 FIX: No getBlobUrl(src) fallback. Only display the thumbnail.
@@ -285,22 +294,30 @@ function SceneNode({ id, data, selected }: NodeProps<SceneNodeData>) {
       {/* Choices / Output handles - only show if there are choices */}
       {data.choices && data.choices.length > 0 && (
         <div className="border-t border-node-scene/30">
-          {data.choices.map((choice, index) => (
-            <div
-              key={choice.id}
-              className="relative px-3 py-1.5 text-xs text-editor-muted flex items-center justify-between hover:bg-node-scene/10"
-            >
-              <span className="truncate pr-4">
-                {choice.label || `Choice ${index + 1}`}
-              </span>
-              <Handle
-                type="source"
-                position={Position.Right}
-                id={choice.id}
-                className="!bg-node-scene !w-3 !h-3 !right-[-6px]"
-              />
-            </div>
-          ))}
+          {data.choices.map((choice, index) => {
+            const rawLabel = (choice as any)?.label;
+            const safeLabel = typeof rawLabel === 'string'
+              ? rawLabel
+              : rawLabel && typeof rawLabel === 'object'
+                ? String(rawLabel.text || rawLabel.label || rawLabel.title || `Choice ${index + 1}`)
+                : `Choice ${index + 1}`;
+            return (
+              <div
+                key={choice.id || `choice_${index}`}
+                className="relative px-3 py-1.5 text-xs text-editor-muted flex items-center justify-between hover:bg-node-scene/10"
+              >
+                <span className="truncate pr-4">
+                  {safeLabel || `Choice ${index + 1}`}
+                </span>
+                <Handle
+                  type="source"
+                  position={Position.Right}
+                  id={choice.id}
+                  className="!bg-node-scene !w-3 !h-3 !right-[-6px]"
+                />
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

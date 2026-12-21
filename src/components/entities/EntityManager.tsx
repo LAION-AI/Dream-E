@@ -29,6 +29,7 @@ import {
   FolderOpen,
   Volume2,
   GitBranch,
+  Layers,
   type LucideIcon,
 } from 'lucide-react';
 import type { EntityCategory, Entity, SceneNode, EntityStateChangeEvent } from '@/types';
@@ -40,9 +41,16 @@ import { getAssetFingerprint } from '@/utils/assetFingerprint';
 import { computeNodeDepths } from '@/utils/graphDepth';
 import ProfileViewer from './ProfileViewer';
 import ImageGenerationOverlay from '@components/media/ImageGenerationOverlay';
+import ReferenceApprovalOverlay from '@components/media/ReferenceApprovalOverlay';
 import TTSGenerationOverlay from '@components/media/TTSGenerationOverlay';
 import AssetPicker from '@components/media/AssetPicker';
 import { useEditorStore } from '@stores/useEditorStore';
+
+const GEMINI_VOICE_OPTIONS = [
+  'Zephyr', 'Kore', 'Fenrir', 'Puck', 'Aoede', 'Charon', 'Leda', 'Orus',
+  'Callirrhoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina',
+  'Erinome', 'Achird', 'Sulafat', 'Vindemiatrix', 'Sadachbia', 'Gacrux',
+];
 
 // =============================================================================
 // DESCRIPTION TEMPLATES — schema-inspired heading prompts
@@ -327,6 +335,8 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
 
   /** State for image generation overlay */
   const [imageGenOpen, setImageGenOpen] = useState(false);
+  /** State for interactive Reference Approval Overlay (portrait / style sheet) */
+  const [approvalStage, setApprovalStage] = useState<'portrait' | 'stylesheet' | null>(null);
   /** State for asset picker (images) */
   const [imageAssetPickerOpen, setImageAssetPickerOpen] = useState(false);
   /** State for TTS generation overlay (voice) */
@@ -426,6 +436,10 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
     handleUpdateField({ referenceImage: url || undefined });
   };
 
+  const handleStyleSheetImageChange = (_file: File | null, url: string | null) => {
+    handleUpdateField({ styleSheetImage: url || undefined });
+  };
+
   const handleReferenceVoiceChange = (_file: File | null, url: string | null) => {
     handleUpdateField({ referenceVoice: url || undefined });
   };
@@ -461,9 +475,9 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
         title={`${config.pluralLabel} Manager`}
         size="nearfull"
       >
-        <div className="flex h-[78vh] min-h-[500px]">
-          {/* ============== LEFT PANEL: Entity List (fixed width) ============== */}
-          <div className="w-60 flex-shrink-0 border-r border-editor-border flex flex-col">
+        <div className="flex flex-col md:flex-row h-[78vh] min-h-[460px]">
+          {/* ============== LEFT PANEL: Entity List ============== */}
+          <div className="w-full md:w-60 max-h-44 md:max-h-none flex-shrink-0 border-b md:border-b-0 md:border-r border-editor-border flex flex-col">
             {/* Search bar */}
             <div className="p-3 border-b border-editor-border">
               <div className="relative">
@@ -527,25 +541,55 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
           <div className="flex-1 overflow-y-auto">
             {selectedEntity ? (
               <div className="p-6 space-y-5">
-                {/* 1. NAME */}
-                <div>
-                  <label className="input-label">Name</label>
-                  <input
-                    type="text"
-                    value={selectedEntity.name}
-                    onChange={(e) => handleUpdateField({ name: e.target.value })}
-                    className="input text-lg font-semibold"
-                    placeholder={`${config.singularLabel} name`}
-                  />
+                {/* 1. NAME + Character Role/Voice */}
+                <div className="space-y-3">
+                  <div>
+                    <label className="input-label">Name</label>
+                    <input
+                      type="text"
+                      value={selectedEntity.name}
+                      onChange={(e) => handleUpdateField({ name: e.target.value })}
+                      className="input text-lg font-semibold"
+                      placeholder={`${config.singularLabel} name`}
+                    />
+                  </div>
+
+                  {config.hasVoice && (
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      <label className="flex items-center gap-2 text-xs text-editor-text cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={!!selectedEntity.isPlayerCharacter}
+                          onChange={(e) => handleUpdateField({ isPlayerCharacter: e.target.checked })}
+                          className="rounded border-editor-border"
+                        />
+                        <span>Player Character (PC)</span>
+                      </label>
+
+                      <div className="flex items-center gap-2">
+                        <label className="text-xs text-editor-muted">TTS Voice:</label>
+                        <select
+                          value={selectedEntity.ttsVoice || ''}
+                          onChange={(e) => handleUpdateField({ ttsVoice: e.target.value || undefined })}
+                          className="bg-editor-bg border border-editor-border rounded-md px-2 py-1 text-xs text-editor-text"
+                        >
+                          <option value="">Auto-assign</option>
+                          {GEMINI_VOICE_OPTIONS.map((v) => (
+                            <option key={v} value={v}>{v}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {/* 2. MEDIA — Reference Image, Voice (characters only), Music */}
-                <div className={`grid gap-5 ${config.hasVoice ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                {/* 2. MEDIA — Reference Image, Style Sheet (characters), Voice, Music */}
+                <div className={`grid gap-5 grid-cols-1 sm:grid-cols-2 ${config.hasVoice ? 'lg:grid-cols-2' : 'lg:grid-cols-2'}`}>
                   {/* Reference Image */}
                   <div>
                     <MediaUploader
                       type="image"
-                      label="Reference Image"
+                      label={config.hasVoice ? 'Portrait Reference' : 'Reference Image'}
                       value={selectedEntity.referenceImage}
                       onChange={handleReferenceImageChange}
                       placeholder="Upload visual reference"
@@ -555,14 +599,20 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
                           : undefined
                       }
                     />
-                    {/* Generate Image + Select from Assets buttons */}
+                    {/* Interactive Proposal + Generate + Assets buttons */}
                     <div className="flex gap-2 mt-2 flex-wrap">
+                      <button
+                        onClick={() => setApprovalStage('portrait')}
+                        className="flex items-center gap-1 px-2.5 py-1 text-[11px] rounded bg-purple-500/15 border border-purple-500/40 hover:bg-purple-500/25 transition-colors text-purple-300 font-medium"
+                      >
+                        <Sparkles size={11} />
+                        Propose / Refine
+                      </button>
                       <button
                         onClick={() => setImageGenOpen(true)}
                         className="flex items-center gap-1 px-2 py-1 text-[11px] rounded bg-accent/10 border border-accent/30 hover:bg-accent/20 transition-colors text-accent"
                       >
-                        <Sparkles size={10} />
-                        Generate
+                        Custom Gen
                       </button>
                       <button
                         onClick={() => setImageAssetPickerOpen(true)}
@@ -573,6 +623,31 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
                       </button>
                     </div>
                   </div>
+
+                  {/* Character Style Sheet / Multi-Angle Turnaround (characters only) */}
+                  {config.hasVoice && (
+                    <div>
+                      <MediaUploader
+                        type="image"
+                        label="Character Style Sheet (Multi-Angle)"
+                        value={selectedEntity.styleSheetImage}
+                        onChange={handleStyleSheetImageChange}
+                        placeholder="Upload or generate 4-angle body & outfit turnaround sheet"
+                      />
+                      <div className="flex gap-2 mt-2 flex-wrap">
+                        <button
+                          onClick={() => setApprovalStage('stylesheet')}
+                          className="flex items-center gap-1 px-2.5 py-1 text-[11px] rounded bg-indigo-500/15 border border-indigo-500/40 hover:bg-indigo-500/25 transition-colors text-indigo-300 font-medium"
+                        >
+                          <Layers size={11} />
+                          {selectedEntity.styleSheetImage ? 'Refine Style Sheet' : 'Generate Style Sheet'}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-editor-muted mt-1">
+                        Sent alongside portrait to Nano Banana 3 for consistent body build &amp; outfit across scenes.
+                      </p>
+                    </div>
+                  )}
 
                   {/* Reference Voice (characters only) */}
                   {config.hasVoice && (
@@ -865,6 +940,29 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
           }}
           filterType="audio"
           title={selectedEntity ? `Select Voice — ${selectedEntity.name}` : 'Select Voice'}
+        />
+      )}
+
+      {/* Interactive Reference Approval Overlay (Portrait + Character Style Sheet) */}
+      {selectedEntity && approvalStage && (
+        <ReferenceApprovalOverlay
+          isOpen={true}
+          items={[{
+            entityId: selectedEntity.id,
+            entityName: selectedEntity.name,
+            category: selectedEntity.category,
+            isPlayerCharacter: selectedEntity.isPlayerCharacter,
+            description: selectedEntity.description || selectedEntity.summary || '',
+            prompt: selectedEntity.summary || selectedEntity.description?.slice(0, 400) || selectedEntity.name,
+            imageDataUrl: selectedEntity.referenceImage,
+            styleSheetDataUrl: selectedEntity.styleSheetImage,
+            stage: approvalStage,
+          }]}
+          onClose={() => setApprovalStage(null)}
+          onApprovePortrait={(eid, dataUrl) => updateEntity(eid, { referenceImage: dataUrl })}
+          onApproveStyleSheet={(eid, dataUrl) => updateEntity(eid, { styleSheetImage: dataUrl })}
+          onRemoveImage={(eid, st) => updateEntity(eid, st === 'stylesheet' ? { styleSheetImage: undefined } : { referenceImage: undefined })}
+          onItemFinished={() => setApprovalStage(null)}
         />
       )}
 

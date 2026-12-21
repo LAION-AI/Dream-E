@@ -129,7 +129,25 @@ const ASSET_UPLOAD_BATCH_SIZE = 3;
  * it only needs re-uploading if its content changes (which gets a new ID
  * due to the deterministic ID scheme: projectId_nodeId_field).
  */
-const syncedAssetIds = new Set<string>();
+const SYNCED_CACHE_KEY = 'dreame_synced_assets_v1';
+const syncedAssetIds = new Set<string>(
+  (() => {
+    try {
+      const raw = sessionStorage.getItem(SYNCED_CACHE_KEY);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  })()
+);
+const inFlightAssetUploads = new Set<string>();
+
+function markAssetSynced(key: string) {
+  syncedAssetIds.add(key);
+  try {
+    sessionStorage.setItem(SYNCED_CACHE_KEY, JSON.stringify(Array.from(syncedAssetIds).slice(-500)));
+  } catch {}
+}
 
 /**
  * SYNC ASSETS TO SERVER
@@ -166,13 +184,15 @@ async function syncAssetsToServer(projectId: string): Promise<void> {
     // Key is "assetId:size" so a changed blob (same ID, different size) re-syncs.
     const toSync = assets.filter((asset) => {
       const key = `${asset.id}:${asset.size}`;
-      return !syncedAssetIds.has(key);
+      return !syncedAssetIds.has(key) && !inFlightAssetUploads.has(key);
     });
 
     if (toSync.length === 0) {
       console.log(`[Sync] All ${assets.length} assets already synced this session for project ${projectId}`);
       return;
     }
+
+    for (const a of toSync) inFlightAssetUploads.add(`${a.id}:${a.size}`);
 
     console.log(`[Sync] Syncing ${toSync.length} asset(s) to server for project ${projectId} (${assets.length - toSync.length} already synced)`);
 
@@ -189,10 +209,11 @@ async function syncAssetsToServer(projectId: string): Promise<void> {
       );
 
       for (let j = 0; j < results.length; j++) {
+        const asset = batch[j];
+        const key = `${asset.id}:${asset.size}`;
+        inFlightAssetUploads.delete(key);
         if (results[j].status === 'fulfilled') {
-          const asset = batch[j];
-          const key = `${asset.id}:${asset.size}`;
-          syncedAssetIds.add(key);
+          markAssetSynced(key);
           uploaded++;
         } else {
           failed++;
@@ -389,6 +410,10 @@ export async function loadProjectFromServer(id: string): Promise<Project | null>
     if (!project || !project.id || !project.info) {
       console.warn('[Sync] Server returned invalid project data for:', id);
       return null;
+    }
+
+    if (typeof body.updatedAt === 'number' && body.updatedAt > (project.info.updatedAt || 0)) {
+      project.info.updatedAt = body.updatedAt;
     }
 
     return project;

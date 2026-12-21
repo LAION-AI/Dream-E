@@ -38,10 +38,10 @@ const { getDb, saveDb } = require('../db.cjs');
  * Used when creating a new user_limits row for a user who doesn't have one yet.
  */
 const DEFAULT_LIMITS = {
-  max_projects: 20,
-  daily_llm_tokens: 500000,
-  daily_images: 50,
-  daily_tts_seconds: 600,
+  max_projects: 100,
+  daily_llm_tokens: 50000000,
+  daily_images: 5000,
+  daily_tts_seconds: 36000,
   is_admin: 0,
   is_active: 1,
   notes: '',

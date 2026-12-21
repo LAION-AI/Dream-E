@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '@components/common/Modal';
 import { useImageGenStore } from '@/stores/useImageGenStore';
+import { authFetch } from '@services/authService';
 import AssetPicker from './AssetPicker';
 
 // =============================================================================
@@ -226,7 +227,7 @@ export default function ImageGenerationOverlay({
         body.referenceImages = referenceImages;
       }
 
-      const res = await fetch('/api/generate-image', {
+      const res = await authFetch('/api/v2/ai/generate-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

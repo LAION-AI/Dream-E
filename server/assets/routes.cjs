@@ -132,9 +132,9 @@ router.get('/:id', async (req, res) => {
     // Set the Content-Type so the browser can render images/play audio directly.
     res.setHeader('Content-Type', mimeType || 'application/octet-stream');
 
-    // Set cache headers: assets are immutable (identified by UUID), so they can
-    // be cached aggressively. If the content changes, a new asset ID is generated.
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    // Use private, no-cache so replaced/restored portraits & large audio files
+    // are never served stale or rejected by browser HTTP cache size limits.
+    res.setHeader('Cache-Control', 'private, no-store');
 
     // Stream the file to the response to avoid loading the entire thing into memory.
     const stream = fs.createReadStream(assetPath);

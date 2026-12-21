@@ -32,7 +32,7 @@
  */
 
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { Suspense, lazy } from 'react';
+import React, { Suspense, lazy } from 'react';
 
 // Register the bunny scene injector on window (dev utility)
 import '@/utils/injectBunnyScene';
@@ -167,17 +167,54 @@ function NotFound() {
  * is not authenticated. It also shows a loading spinner during token refresh
  * to prevent a flash of the login page on page reload.
  */
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected UI error' };
+  }
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('[AppErrorBoundary] Caught error:', error, info);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="h-screen w-screen bg-editor-bg text-editor-text flex items-center justify-center p-6">
+          <div className="max-w-md w-full rounded-2xl bg-editor-surface border border-red-500/40 p-6 space-y-4">
+            <h2 className="text-lg font-bold text-white">Something went wrong rendering this view</h2>
+            <p className="text-xs font-mono text-red-300 bg-black/40 p-3 rounded-lg break-words">
+              {this.state.message}
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => { this.setState({ hasError: false, message: '' }); window.location.href = '/'; }}
+                className="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-sm font-medium"
+              >
+                Back to Start Menu
+              </button>
+              <button
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-gray-200 text-sm"
+              >
+                Reload
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function App() {
   return (
-    /**
-     * BROWSER ROUTER
-     * Enables client-side routing using the browser's History API.
-     *
-     * How it works:
-     * - Intercepts link clicks and navigation
-     * - Updates the URL without full page reload
-     * - Renders the correct component for the URL
-     */
+    <AppErrorBoundary>
     <BrowserRouter>
       {/**
        * SUSPENSE
@@ -364,6 +401,7 @@ function App() {
         </Routes>
       </Suspense>
     </BrowserRouter>
+    </AppErrorBoundary>
   );
 }
 

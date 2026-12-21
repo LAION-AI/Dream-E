@@ -83,19 +83,29 @@ function verifyProjectOwnership(db, projectId, userId, res) {
 function extractProjectSummary(dataStr, projectId) {
   try {
     const data = JSON.parse(dataStr);
+    const nodeCount = Array.isArray(data?.nodes)
+      ? data.nodes.length
+      : data?.scenes
+        ? Object.keys(data.scenes).length
+        : 0;
+    const mode = data?.mode || data?.settings?.mode || 'game';
+    const theme = typeof data?.info?.theme === 'string'
+      ? data.info.theme
+      : typeof data?.settings?.theme === 'string'
+        ? data.settings.theme
+        : 'modern';
     return {
       title: data?.info?.title || data?.settings?.projectName || `Project ${projectId.slice(0, 8)}`,
-      nodeCount: data?.scenes ? Object.keys(data.scenes).length : 0,
-      mode: data?.settings?.mode || 'editor',
-      theme: data?.settings?.theme || 'default',
+      nodeCount,
+      mode,
+      theme,
     };
   } catch {
-    // If the JSON is malformed, return safe defaults.
     return {
       title: `Project ${projectId.slice(0, 8)}`,
       nodeCount: 0,
-      mode: 'unknown',
-      theme: 'default',
+      mode: 'game',
+      theme: 'modern',
     };
   }
 }
@@ -222,7 +232,7 @@ function cleanBlobUrls(data) {
 
   const assetFields = [
     'backgroundImage', 'backgroundMusic', 'voiceoverAudio',
-    'referenceImage', 'referenceVoice', 'defaultMusic', 'image',
+    'referenceImage', 'styleSheetImage', 'referenceVoice', 'defaultMusic', 'image',
   ];
 
   let cleaned = 0;
@@ -280,7 +290,7 @@ function repairAssetReferences(data, projectId, db) {
   if (!data || typeof data !== 'object' || !projectId) return data;
 
   const sceneFields = ['backgroundImage', 'backgroundMusic', 'voiceoverAudio'];
-  const entityFields = ['referenceImage', 'referenceVoice', 'defaultMusic'];
+  const entityFields = ['referenceImage', 'styleSheetImage', 'referenceVoice', 'defaultMusic'];
   const cowriteFields = ['image', 'voiceoverAudio', 'backgroundMusic'];
   let repaired = 0;
 

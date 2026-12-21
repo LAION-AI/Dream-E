@@ -60,7 +60,7 @@ const COWRITE_NODE_TYPES = new Set(['storyRoot', 'plot', 'act', 'cowriteScene', 
 const COWRITE_ASSET_FIELDS = ['image', 'voiceoverAudio', 'backgroundMusic'] as const;
 
 /** Fields on Entity that hold large binary assets */
-const ENTITY_ASSET_FIELDS = ['referenceImage', 'referenceVoice', 'defaultMusic'] as const;
+const ENTITY_ASSET_FIELDS = ['referenceImage', 'styleSheetImage', 'referenceVoice', 'defaultMusic'] as const;
 
 // =============================================================================
 // ASSET EXTRACTION & RESOLUTION (CORE OF THE SEPARATED STORAGE SYSTEM)
@@ -149,8 +149,16 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
         data[field] = `asset:${assetId}`;
         extracted++;
       } else {
-        failedResolves++;
-        console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve blob for scene ${node.id}.${field} (${val.substring(0, 60)}...)`);
+        // Fallback: if this asset is already persisted in IndexedDB, preserve its asset: reference
+        // instead of leaving a dead blob: URL that would get wiped on server sync!
+        const existingRec = await db.assets.get(assetId);
+        if (existingRec) {
+          data[field] = `asset:${assetId}`;
+          skippedAssetRef++;
+        } else {
+          failedResolves++;
+          console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve blob for scene ${node.id}.${field} (${val.substring(0, 60)}...)`);
+        }
       }
     }
   }
@@ -228,8 +236,15 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
         e[field] = `asset:${assetId}`;
         extracted++;
       } else {
-        failedResolves++;
-        console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve blob for entity ${entity.id}.${field} (${(val as string).substring(0, 60)}...)`);
+        // Fallback: preserve existing IndexedDB asset reference so entity portraits/style sheets are NEVER lost!
+        const existingRec = await db.assets.get(assetId);
+        if (existingRec) {
+          e[field] = `asset:${assetId}`;
+          skippedAssetRef++;
+        } else {
+          failedResolves++;
+          console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve blob for entity ${entity.id}.${field} (${(val as string).substring(0, 60)}...)`);
+        }
       }
     }
   }
@@ -290,93 +305,183 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
  * @param project - The project loaded from IndexedDB (mutated in place)
  * @returns Number of asset references resolved
  */
+// =============================================================================
+// UNLIMITED ON-DEMAND ASSET LOADER (scales to 10,000+ assets with low RAM)
+// =============================================================================
+
+/** In-memory cache: assetId → active blob: URL (0ms repeat lookups) */
+const resolvedAssetUrlCache = new Map<string, string>();
+/** Deduplicates concurrent fetches for the same assetId */
+const inFlightAssetResolves = new Map<string, Promise<string>>();
+
+/**
+ * Clear in-memory asset URL cache entries (e.g., when refreshing a newer project
+ * version from the server so replaced/restored portraits are fetched fresh).
+ */
+export function clearResolvedAssetCache(projectId?: string): void {
+  if (!projectId) {
+    resolvedAssetUrlCache.clear();
+    return;
+  }
+  const prefix = `${projectId}_`;
+  for (const key of Array.from(resolvedAssetUrlCache.keys())) {
+    if (key.startsWith(prefix)) resolvedAssetUrlCache.delete(key);
+  }
+}
+
+/**
+ * Lazily resolve ANY asset value (`asset:<id>`, `blob:...`, `data:...`, or `/path`)
+ * into a browser-renderable URL on demand — with NO recovery count cap!
+ *
+ * Resolution order for `asset:<id>`:
+ *   1. In-memory `resolvedAssetUrlCache` (0ms)
+ *   2. Local IndexedDB `db.assets` (~2ms)
+ *   3. Server `GET /api/v2/assets/:id` (auto-cached into IndexedDB for next time)
+ */
+export async function ensureAssetBlobUrl(
+  value: string | undefined,
+  projectId?: string
+): Promise<string> {
+  if (!value) return '';
+  if (!value.startsWith('asset:')) {
+    return getBlobUrl(value) || value;
+  }
+
+  const assetId = value.slice(6);
+  const cached = resolvedAssetUrlCache.get(assetId);
+  if (cached) return cached;
+
+  const inflight = inFlightAssetResolves.get(assetId);
+  if (inflight) return inflight;
+
+  // Infer projectId from deterministic assetId (`project_<uuid>_...`) if omitted
+  const inferredProjectId = projectId || (() => {
+    const m = assetId.match(/^(.+?)_(?:node_|entity_|coverImage)/);
+    return m ? m[1] : 'unknown';
+  })();
+
+  const promise = (async (): Promise<string> => {
+    try {
+      let blob: Blob | undefined;
+      const record = await db.assets.get(assetId);
+      if (record?.blob) {
+        blob = record.blob;
+      } else {
+        const recovered = await recoverAssetFromServer(assetId, inferredProjectId);
+        if (recovered && recovered !== 'not_found' && recovered.blob) {
+          blob = recovered.blob;
+        }
+      }
+
+      if (blob) {
+        const blobUrl = URL.createObjectURL(blob);
+        registerBlob(blobUrl, blob);
+        resolvedAssetUrlCache.set(assetId, blobUrl);
+        return blobUrl;
+      }
+      return '';
+    } catch (err) {
+      console.warn(`[ProjectsDB] ensureAssetBlobUrl failed for ${assetId}:`, err);
+      return '';
+    } finally {
+      inFlightAssetResolves.delete(assetId);
+    }
+  })();
+
+  inFlightAssetResolves.set(assetId, promise);
+  return promise;
+}
+
+/**
+ * Smart Startup Hydration — hydrates ONLY the hot working set immediately so
+ * even projects with thousands of scenes, entities, objects, and audio files
+ * open in <1s with tiny RAM usage. All remaining `asset:<id>` refs stay intact
+ * (~60 bytes each) and hydrate seamlessly on-demand via `ensureAssetBlobUrl()`.
+ */
 async function resolveAssetReferences(project: Project): Promise<number> {
   let resolved = 0;
-  // Reset server recovery counter for this load cycle
-  serverRecoveryCount = 0;
 
-  // Scene node assets
-  for (const node of project.nodes) {
-    if (node.type !== 'scene') continue;
-    const data = node.data as Record<string, unknown>;
-    for (const field of SCENE_ASSET_FIELDS) {
-      const val = data[field];
-      if (typeof val === 'string' && val.startsWith('asset:')) {
-        const assetId = val.slice(6); // Remove 'asset:' prefix
-        const success = await resolveOneAsset(assetId, project.id, data, field);
-        if (success) resolved++;
-      }
+  const sceneNodes = project.nodes.filter((n) => n.type === 'scene');
+  const recentScenes = sceneNodes.slice(-3); // Hot set: last 3 scenes
+  const latestScene = recentScenes[recentScenes.length - 1];
+
+  // Identify entities linked to the latest scene so they always hydrate first
+  const priorityEntityIds = new Set<string>();
+  if (latestScene?.data) {
+    const d = latestScene.data as Record<string, unknown>;
+    for (const k of ['linkedCharacters', 'linkedLocations', 'linkedObjects', 'linkedConcepts']) {
+      for (const id of ((d[k] as string[]) || [])) priorityEntityIds.add(id);
     }
   }
 
-  // Co-write node assets (storyRoot, plot, act, cowriteScene)
-  for (const node of project.nodes) {
-    if (!COWRITE_NODE_TYPES.has(node.type)) continue;
-    const data = node.data as Record<string, unknown>;
-    for (const field of COWRITE_ASSET_FIELDS) {
-      const val = data[field];
-      if (typeof val === 'string' && val.startsWith('asset:')) {
-        const assetId = val.slice(6);
-        const success = await resolveOneAsset(assetId, project.id, data, field);
-        if (success) resolved++;
-      }
-    }
-  }
+  const tasks: Array<{ assetId: string; target: Record<string, unknown>; field: string }> = [];
 
-  // Entity assets
-  for (const entity of (project.entities || [])) {
+  // 1. Hot Entity images (portraits + 4-view style sheets): priority entities first, up to 40 eager
+  const sortedEntities = [...(project.entities || [])].sort((a, b) => {
+    const ap = priorityEntityIds.has(a.id) ? 0 : 1;
+    const bp = priorityEntityIds.has(b.id) ? 0 : 1;
+    return ap - bp;
+  });
+
+  let eagerEntityImages = 0;
+  const MAX_EAGER_ENTITY_IMAGES = 40;
+  for (const entity of sortedEntities) {
+    if (eagerEntityImages >= MAX_EAGER_ENTITY_IMAGES) break;
     const e = entity as unknown as Record<string, unknown>;
-    for (const field of ENTITY_ASSET_FIELDS) {
+    for (const field of ['referenceImage', 'styleSheetImage'] as const) {
       const val = e[field];
       if (typeof val === 'string' && val.startsWith('asset:')) {
-        const assetId = val.slice(6);
-        const success = await resolveOneAsset(assetId, project.id, e, field);
-        if (success) resolved++;
+        tasks.push({ assetId: val.slice(6), target: e, field });
+        eagerEntityImages++;
       }
     }
   }
+
+  // 2. Hot Scene images: only the last 3 scenes eagerly (older scenes stay `asset:<id>` and lazy-load on-demand!)
+  for (const node of recentScenes) {
+    const data = node.data as Record<string, unknown>;
+    const bg = data.backgroundImage;
+    if (typeof bg === 'string' && bg.startsWith('asset:')) {
+      tasks.push({ assetId: bg.slice(6), target: data, field: 'backgroundImage' });
+    }
+  }
+
+  // Latest scene music/voiceover if present
+  if (latestScene?.data) {
+    const data = latestScene.data as Record<string, unknown>;
+    for (const field of ['backgroundMusic', 'voiceoverAudio'] as const) {
+      const val = data[field];
+      if (typeof val === 'string' && val.startsWith('asset:')) {
+        tasks.push({ assetId: val.slice(6), target: data, field });
+      }
+    }
+  }
+
+  // Resolve hot working set in bounded parallel batches (6 concurrent, NO total cap!)
+  const CONCURRENCY = 6;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < tasks.length) {
+      const task = tasks[cursor++];
+      const ok = await resolveOneAsset(task.assetId, project.id, task.target, task.field);
+      if (ok) resolved++;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, () => worker()));
 
   // Cover image
   if (project.info.coverImage?.startsWith('asset:')) {
     const assetId = project.info.coverImage.slice(6);
-    // Use a wrapper object so resolveOneAsset can assign to it
     const wrapper: Record<string, unknown> = { coverImage: project.info.coverImage };
     const success = await resolveOneAsset(assetId, project.id, wrapper, 'coverImage');
     if (success) {
       project.info.coverImage = wrapper.coverImage as string;
       resolved++;
-    } else {
-      project.info.coverImage = '';
     }
   }
 
   return resolved;
 }
-
-/**
- * RESOLVE ONE ASSET (with server fallback)
- *
- * Attempts to resolve a single asset:{id} reference:
- * 1. First tries IndexedDB (fast, local)
- * 2. If not in IndexedDB, tries fetching from the server API (recovery path)
- * 3. If recovered from server, caches in IndexedDB for next time
- * 4. Creates a blob URL and registers it in blobCache
- *
- * WHY SERVER FALLBACK:
- * IndexedDB can be evicted by the browser under storage pressure, or the user
- * may be on a new device/browser. If assets were previously synced to the server
- * (by syncAssetsToServer in syncService.ts), this fallback can recover them
- * transparently — the user never sees a broken image.
- *
- * @param assetId - The asset ID (without the "asset:" prefix)
- * @param projectId - The project ID (for caching recovered assets)
- * @param target - The object to write the blob URL into
- * @param field - The field name on the target object
- * @returns true if the asset was resolved, false if not found anywhere
- */
-/** Max server recovery attempts per project load to avoid hammering the API */
-const MAX_SERVER_RECOVERIES = 10;
-let serverRecoveryCount = 0;
 
 async function resolveOneAsset(
   assetId: string,
@@ -384,6 +489,13 @@ async function resolveOneAsset(
   target: Record<string, unknown>,
   field: string
 ): Promise<boolean> {
+  // Check in-memory cache first
+  const cached = resolvedAssetUrlCache.get(assetId);
+  if (cached) {
+    target[field] = cached;
+    return true;
+  }
+
   // 1. Try IndexedDB first (fast, local)
   let blob: Blob | undefined;
   const record = await db.assets.get(assetId);
@@ -391,14 +503,13 @@ async function resolveOneAsset(
     blob = record.blob;
   }
 
-  // 2. If not in IndexedDB, try recovering from the server.
-  // Limit server recovery attempts to avoid hammering the API when many
-  // assets are missing (e.g., after cache clear on a 86-scene project).
-  // After MAX_SERVER_RECOVERIES, just mark assets as empty.
-  if (!blob && serverRecoveryCount < MAX_SERVER_RECOVERIES) {
-    serverRecoveryCount++;
+  // 2. If not in IndexedDB, recover from server (UNLIMITED — never silently drops assets!)
+  let confirmedMissingOnServer = false;
+  if (!blob) {
     const recovered = await recoverAssetFromServer(assetId, projectId);
-    if (recovered) {
+    if (recovered === 'not_found') {
+      confirmedMissingOnServer = true;
+    } else if (recovered && recovered.blob) {
       blob = recovered.blob;
     }
   }
@@ -407,13 +518,17 @@ async function resolveOneAsset(
   if (blob) {
     const blobUrl = URL.createObjectURL(blob);
     registerBlob(blobUrl, blob);
+    resolvedAssetUrlCache.set(assetId, blobUrl);
     target[field] = blobUrl;
     return true;
   }
 
-  // 4. Asset not found anywhere
-  console.warn(`[ProjectsDB] Asset not found (local or server): ${assetId}`);
-  target[field] = '';
+  // 4. Only wipe to '' if the server explicitly confirmed 404.
+  //    On transient network errors, KEEP `asset:${assetId}` intact!
+  console.warn(`[ProjectsDB] Asset not found (local or server): ${assetId} (confirmed404=${confirmedMissingOnServer})`);
+  if (confirmedMissingOnServer) {
+    target[field] = '';
+  }
   return false;
 }
 
@@ -434,18 +549,15 @@ async function resolveOneAsset(
 async function recoverAssetFromServer(
   assetId: string,
   projectId: string
-): Promise<{ blob: Blob } | null> {
+): Promise<{ blob: Blob } | 'not_found' | null> {
   try {
-    // Dynamic imports to avoid circular dependencies — authService and
-    // useAuthStore are imported lazily only when needed.
     const { authFetch } = await import('@/services/authService');
     const { useAuthStore } = await import('@/stores/useAuthStore');
 
     if (!useAuthStore.getState().isAuthenticated) return null;
 
-    // The server's GET /assets/:id streams the raw binary file with
-    // the correct Content-Type header. We fetch it as a blob directly.
     const res = await authFetch(`/api/v2/assets/${assetId}`);
+    if (res.status === 404) return 'not_found';
     if (!res.ok) return null;
 
     const blob = await res.blob();
@@ -789,6 +901,28 @@ export async function createProject(
  * @returns The project with blob URLs, or null if not found
  * @throws Error if retrieval fails
  */
+/**
+ * Sanitize scene node choice labels so malformed LLM objects like {id, text}
+ * can never crash React in the Node Editor or Player.
+ */
+function sanitizeProjectChoices(project: Project): void {
+  for (const node of project.nodes || []) {
+    if (node.type !== 'scene' || !node.data) continue;
+    const choices = (node.data as any).choices;
+    if (!Array.isArray(choices)) continue;
+    for (let i = 0; i < choices.length; i++) {
+      const c = choices[i];
+      if (!c) continue;
+      if (typeof c.label !== 'string') {
+        const lbl = c.label;
+        c.label = (lbl && typeof lbl === 'object')
+          ? String(lbl.text || lbl.label || lbl.title || `Choice ${i + 1}`)
+          : `Choice ${i + 1}`;
+      }
+    }
+  }
+}
+
 export async function getProject(id: string): Promise<Project | null> {
   logDB('Getting project', id);
 
@@ -796,62 +930,58 @@ export async function getProject(id: string): Promise<Project | null> {
     // Query database for the project
     const record = await db.projects.get(id);
 
-    // If not in IndexedDB, try fetching from the server.
-    // This handles the case where the user is on a new device or cleared
-    // their browser cache but the project exists on the server.
-    if (!record) {
-      logDB('Project not found locally, trying server', id);
+    // Check if the server has a strictly newer/repaired version (cross-device sync & server repairs!)
+    let serverProject: Project | null = null;
+    try {
+      serverProject = await loadProjectFromServer(id);
+    } catch {
+      serverProject = null;
+    }
 
-      const serverProject = await loadProjectFromServer(id);
-      if (serverProject) {
-        logDB('Project fetched from server, caching in IndexedDB', id);
+    const serverUpdatedAt = serverProject?.info?.updatedAt || 0;
+    const localUpdatedAt = Math.max(record?.updatedAt || 0, record?.data?.info?.updatedAt || 0);
+    const shouldUseServer = !!serverProject && (!record || serverUpdatedAt > localUpdatedAt + 1500);
 
-        // Cache in IndexedDB for next time (extract assets to separate records)
+    if (shouldUseServer && serverProject) {
+      logDB(record ? 'Server project is newer than local cache — refreshing' : 'Project not found locally, using server', id);
+
+      sanitizeProjectChoices(serverProject);
+
+      // Clear stale cached assets for this project when server is strictly newer so restored portraits/scenes reload cleanly!
+      if (record) {
+        clearResolvedAssetCache(id);
         try {
-          const cacheCopy = structuredClone(serverProject);
-          await extractAndSaveAssets(cacheCopy, serverProject.id);
-          await db.projects.put({
-            id: serverProject.id,
-            data: cacheCopy,
-            updatedAt: Date.now(),
-          });
-        } catch (cacheErr) {
-          // Cache failure is non-fatal — we still have the server copy in memory
-          console.warn('[ProjectsDB] Failed to cache server project in IndexedDB:', cacheErr);
+          await db.assets.where('projectId').equals(id).delete();
+        } catch (clearErr) {
+          console.warn('[ProjectsDB] Failed to clear stale local asset cache:', clearErr);
         }
-
-        // Resolve asset references in the server copy so the caller gets blob URLs
-        await resolveAssetReferences(serverProject);
-
-        // Count how many asset fields ended up as empty strings — these are
-        // assets that could not be recovered from either IndexedDB or the server.
-        // Log a warning so the user knows some content may be missing and need
-        // regeneration.
-        let lostAssets = 0;
-        for (const node of serverProject.nodes) {
-          if (node.type === 'scene') {
-            const data = node.data as Record<string, unknown>;
-            for (const field of SCENE_ASSET_FIELDS) {
-              if (data[field] === '') lostAssets++;
-            }
-          }
-        }
-        for (const entity of (serverProject.entities || [])) {
-          const e = entity as unknown as Record<string, unknown>;
-          for (const field of ENTITY_ASSET_FIELDS) {
-            if (e[field] === '') lostAssets++;
-          }
-        }
-        if (lostAssets > 0) {
-          console.warn(`[ProjectsDB] ${lostAssets} assets could not be recovered from server project. They may need to be regenerated.`);
-        }
-
-        return serverProject;
       }
 
-      logDB('Project not found on server either', id);
+      // Cache in IndexedDB for next time (extract inline base64 assets to separate records)
+      try {
+        const cacheCopy = structuredClone(serverProject);
+        await extractAndSaveAssets(cacheCopy, serverProject.id);
+        await db.projects.put({
+          id: serverProject.id,
+          data: cacheCopy,
+          updatedAt: serverUpdatedAt || Date.now(),
+        });
+      } catch (cacheErr) {
+        console.warn('[ProjectsDB] Failed to cache server project in IndexedDB:', cacheErr);
+      }
+
+      // Resolve asset references in the server copy so the caller gets fresh blob URLs
+      await resolveAssetReferences(serverProject);
+      return serverProject;
+    }
+
+    if (!record) {
+      logDB('Project not found locally or on server', id);
       return null;
     }
+
+    // Sanitize choice labels on local record too
+    sanitizeProjectChoices(record.data);
 
     // Check if the local project has many empty asset fields that the server
     // might have repaired. If so, prefer the server version (which runs

@@ -267,8 +267,17 @@ export interface Entity {
   /** Optional reference image as a base64 data URL */
   referenceImage?: string;
 
+  /** Optional multi-angle Character Reference Style Sheet / Model Sheet (front, 3/4, side, back) */
+  styleSheetImage?: string;
+
+  /** Assigned TTS voice name (e.g., "Zephyr", "Kore", "Fenrir", "Puck") for multi-voice narration & future video pipelines */
+  ttsVoice?: string;
+
+  /** Whether this character entity represents the Player Character */
+  isPlayerCharacter?: boolean;
+
   /** Optional reference voice clip as a base64 data URL (characters only).
-   *  Used as a voice identity reference for TTS generation. */
+   *  Used as a voice identity reference for TTS / future video generation. */
   referenceVoice?: string;
 
   /** Optional default music track as a base64 data URL.

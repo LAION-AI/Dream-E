@@ -1,17 +1,18 @@
 /**
  * =============================================================================
- * TTS SERVICE — Chunked Pseudo-Streaming Text-to-Speech
+ * TTS SERVICE — Chunked Multi-Voice Streaming Text-to-Speech
  * =============================================================================
  *
- * Splits text into sentence-based chunks of increasing size, sends them all
- * in parallel to the Gemini TTS API, and plays them back seamlessly as they
- * arrive. Once all chunks are done, concatenates into a single audio data URL
- * for permanent storage on the scene node.
+ * Splits Dream-E's screenplay-inspired scene text into ordered sentence chunks
+ * with per-speaker voice assignments:
+ *   - Narration → Narrator voice (default: Zephyr)
+ *   - Character dialogue (`CHARACTER NAME\n(emotion)\n"Dialogue"`) → Character's
+ *     assigned `entity.ttsVoice` (or deterministic distinct Gemini voice!)
  *
- * Chunk strategy:
- *   Chunk 1: ~100 chars (small, arrives fast for low latency)
- *   Chunk 2: ~200 chars
- *   Chunk 3+: ~400 chars each
+ * Fires chunks in parallel against `/api/v2/ai/generate-tts` (OpenRouter
+ * `google/gemini-3.8-flash-lite-tts` WAV or direct Gemini TTS), plays them
+ * back seamlessly in order as soon as Chunk 0 arrives, and concatenates them
+ * into a single WAV blob URL for permanent scene storage.
  *
  * =============================================================================
  */
@@ -19,6 +20,8 @@
 import { Howl } from 'howler';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { registerBlob } from '@/utils/blobCache';
+import { authFetch } from '@services/authService';
+import type { Entity } from '@/types';
 
 // =============================================================================
 // TYPES
@@ -29,95 +32,226 @@ export interface TTSChunkResult {
   dataUrl: string;
   mimeType: string;
   base64: string;
+  speaker?: string;
+  voice?: string;
 }
 
 export interface TTSStreamHandle {
-  /** Cancel all pending requests and stop playback */
   cancel: () => void;
-  /** Promise that resolves with the final concatenated audio data URL, or null if cancelled */
   finalAudio: Promise<string | null>;
 }
 
-// =============================================================================
-// SENTENCE SPLITTING
-// =============================================================================
+interface TTSSegment {
+  text: string;
+  speaker: string;
+  voice: string;
+}
+
+// Distinct Gemini TTS voice pool for automatic character assignment
+const CHARACTER_VOICE_POOL = [
+  'Kore', 'Fenrir', 'Aoede', 'Charon', 'Leda', 'Orus',
+  'Puck', 'Callirrhoe', 'Enceladus', 'Iapetus', 'Umbriel',
+  'Algieba', 'Despina', 'Erinome', 'Achird', 'Sulafat',
+];
+
+function hashString(str: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
 
 /**
- * Split text into sentences using punctuation rules.
- * Handles: . ! ? followed by whitespace or end of string.
- * Also splits on double newlines (paragraph breaks).
+ * Resolve which Gemini TTS voice should speak a given speaker name.
  */
+function resolveVoiceForSpeaker(
+  speaker: string,
+  narratorVoice: string,
+  entities: Entity[] = []
+): string {
+  const clean = speaker.trim();
+  if (!clean || clean.toLowerCase() === 'narrator') {
+    return narratorVoice;
+  }
+
+  // Match entity by exact or partial name
+  const lower = clean.toLowerCase();
+  const matched = entities.find(
+    (e) =>
+      e.category === 'character' &&
+      (e.name.toLowerCase() === lower ||
+        e.name.toLowerCase().startsWith(lower + ' ') ||
+        lower.startsWith(e.name.toLowerCase() + ' '))
+  );
+  if (
+    matched?.ttsVoice &&
+    CHARACTER_VOICE_POOL.some((v) => v.toLowerCase() === matched.ttsVoice!.toLowerCase())
+  ) {
+    return matched.ttsVoice;
+  }
+
+  // Deterministic distinct voice different from narratorVoice
+  const pool = CHARACTER_VOICE_POOL.filter((v) => v.toLowerCase() !== narratorVoice.toLowerCase());
+  return pool[hashString(lower) % pool.length] || 'Kore';
+}
+
+// =============================================================================
+// MULTI-VOICE PARSING + SENTENCE CHUNKING
+// =============================================================================
+
 function splitIntoSentences(text: string): string[] {
-  // Split on sentence-ending punctuation followed by space/newline, or on paragraph breaks
-  const parts = text.split(/(?<=[.!?])\s+|(?:\n\s*\n)/);
-  return parts.map(s => s.trim()).filter(s => s.length > 0);
+  const parts = text.split(/(?<=[.!?…])\s+|(?:\n\s*\n)/);
+  return parts.map((s) => s.trim()).filter((s) => s.length > 0);
 }
 
 /**
- * Merge sentences into chunks with increasing minimum sizes.
- * Chunk 1: >= 100 chars, Chunk 2: >= 200 chars, Chunk 3+: >= 400 chars.
+ * Parse screenplay-style scene text into ordered (speaker, text) segments.
+ * Handles:
+ *   CHARACTER NAME
+ *   (optional delivery note)
+ *   "Spoken dialogue line..."
+ *
+ * Also handles inline `CHARACTER NAME: "Dialogue"` and standard narration.
  */
-function buildChunks(text: string): string[] {
-  const sentences = splitIntoSentences(text);
-  if (sentences.length === 0) return [text];
+function parseRoleSegments(
+  rawText: string,
+  narratorVoice: string,
+  entities: Entity[] = []
+): TTSSegment[] {
+  const lines = rawText.split(/\r?\n/);
+  const blocks: Array<{ speaker: string; text: string }> = [];
 
-  const thresholds = [100, 200, 400]; // min chars per chunk (repeats last for subsequent)
-  const chunks: string[] = [];
-  let current = '';
-  let chunkIndex = 0;
+  let i = 0;
+  let narrationBuf: string[] = [];
 
-  for (const sentence of sentences) {
-    current += (current ? ' ' : '') + sentence;
-    const threshold = thresholds[Math.min(chunkIndex, thresholds.length - 1)];
-    if (current.length >= threshold) {
-      chunks.push(current);
-      current = '';
-      chunkIndex++;
+  const flushNarration = () => {
+    const joined = narrationBuf.join(' ').replace(/\s+/g, ' ').trim();
+    if (joined) blocks.push({ speaker: 'Narrator', text: joined });
+    narrationBuf = [];
+  };
+
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    if (!line) {
+      i++;
+      continue;
+    }
+
+    // Pattern 1: ALL-CAPS speaker heading on its own line (screenplay format)
+    // e.g. "NADIA" or "DR. FRANK WEBER" (max 40 chars, letters/spaces/dots/hyphens)
+    const isSpeakerHeading =
+      line.length >= 2 &&
+      line.length <= 42 &&
+      /^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(line) &&
+      /[A-ZÄÖÜ]{2}/.test(line) &&
+      i + 1 < lines.length;
+
+    if (isSpeakerHeading) {
+      let nextIdx = i + 1;
+      // Skip optional parenthetical delivery note e.g. "(quietly, amused)"
+      if (nextIdx < lines.length && /^\([^)]{1,120}\)$/.test(lines[nextIdx].trim())) {
+        nextIdx++;
+      }
+      const dialogueLines: string[] = [];
+      while (nextIdx < lines.length) {
+        const dl = lines[nextIdx].trim();
+        if (!dl) break;
+        // Stop if another speaker heading starts
+        if (/^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(dl) && /[A-ZÄÖÜ]{2}/.test(dl) && dl.length <= 42) break;
+        dialogueLines.push(dl);
+        nextIdx++;
+        // Usually screenplay dialogue is 1 block until blank line
+        if (dl.endsWith('"') || dl.endsWith('“') || dl.endsWith('”') || dl.endsWith('«')) break;
+      }
+
+      if (dialogueLines.length > 0) {
+        flushNarration();
+        const spoken = dialogueLines
+          .join(' ')
+          .replace(/^["„“«]+|["„“»]+$/g, '')
+          .trim();
+        if (spoken) {
+          blocks.push({ speaker: line, text: spoken });
+        }
+        i = nextIdx;
+        continue;
+      }
+    }
+
+    // Pattern 2: `Name: "Dialogue"`
+    const colonMatch = line.match(/^([A-ZÄÖÜ][A-Za-zÄÖÜäöüß .'-]{1,30}):\s*["„“](.+)["“”]$/);
+    if (colonMatch) {
+      flushNarration();
+      blocks.push({ speaker: colonMatch[1].trim(), text: colonMatch[2].trim() });
+      i++;
+      continue;
+    }
+
+    narrationBuf.push(line);
+    i++;
+  }
+  flushNarration();
+
+  // Split each block into sentence-based chunks with low-latency first chunk
+  const thresholds = [110, 220, 380];
+  const segments: TTSSegment[] = [];
+  let globalChunkIdx = 0;
+
+  for (const block of blocks) {
+    const voice = resolveVoiceForSpeaker(block.speaker, narratorVoice, entities);
+    const sentences = splitIntoSentences(block.text);
+    if (sentences.length === 0) continue;
+
+    let current = '';
+    for (const sentence of sentences) {
+      current += (current ? ' ' : '') + sentence;
+      const threshold = thresholds[Math.min(globalChunkIdx, thresholds.length - 1)];
+      if (current.length >= threshold) {
+        segments.push({ text: current, speaker: block.speaker, voice });
+        current = '';
+        globalChunkIdx++;
+      }
+    }
+
+    if (current.trim()) {
+      if (
+        segments.length > 0 &&
+        segments[segments.length - 1].voice === voice &&
+        current.length < 45
+      ) {
+        segments[segments.length - 1].text += ' ' + current;
+      } else {
+        segments.push({ text: current, speaker: block.speaker, voice });
+        globalChunkIdx++;
+      }
     }
   }
 
-  // Remaining text — append to last chunk if short, or create new chunk
-  if (current.trim()) {
-    if (chunks.length > 0 && current.length < 50) {
-      chunks[chunks.length - 1] += ' ' + current;
-    } else {
-      chunks.push(current);
-    }
-  }
-
-  return chunks.length > 0 ? chunks : [text];
+  return segments.length > 0
+    ? segments
+    : [{ text: rawText.trim(), speaker: 'Narrator', voice: narratorVoice }];
 }
 
 // =============================================================================
-// TTS API CALL
+// TTS API CALL (Server-Managed OpenRouter / Gemini)
 // =============================================================================
 
 async function generateChunkTTS(
-  text: string,
+  segment: TTSSegment,
   index: number,
   signal: AbortSignal
 ): Promise<TTSChunkResult> {
   const settings = useImageGenStore.getState();
 
-  // Determine which API key(s) to send to the server.
-  // The server endpoint will decide whether to call Google directly or use
-  // HyprLab's Gemini-compatible endpoint based on which keys are available.
-  const googleKey = settings.googleApiKey || '';
-  const hyprLabKey = settings.apiKey || '';
-
-  if (!googleKey && !hyprLabKey) {
-    throw new Error('An API key is required for TTS — set Google API Key or provider key in AI Settings');
-  }
-
-  const res = await fetch('/api/generate-tts', {
+  const res = await authFetch('/api/v2/ai/generate-tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      text,
-      googleApiKey: googleKey,
-      hyprLabApiKey: hyprLabKey,
-      model: settings.tts.model,
-      voice: settings.tts.voice,
+      text: segment.text,
+      voice: segment.voice,
+      speaker: segment.speaker,
       instruction: settings.tts.instruction,
     }),
     signal,
@@ -131,26 +265,53 @@ async function generateChunkTTS(
   const data = await res.json();
   if (!data.dataUrl) throw new Error(`TTS chunk ${index}: no audio returned`);
 
-  // Extract mime and base64 from data URL
   const match = data.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-  const mimeType = match?.[1] || 'audio/wav';
+  const mimeType = match?.[1] || 'audio/mpeg';
   const base64 = match?.[2] || '';
 
-  return { index, dataUrl: data.dataUrl, mimeType, base64 };
+  return {
+    index,
+    dataUrl: data.dataUrl,
+    mimeType,
+    base64,
+    speaker: segment.speaker,
+    voice: segment.voice,
+  };
 }
 
 // =============================================================================
 // AUDIO CONCATENATION
 // =============================================================================
 
-/**
- * Concatenate multiple audio data URLs into one by decoding to PCM,
- * joining the buffers, and re-encoding. Falls back to the first chunk
- * if AudioContext is unavailable.
- */
 async function concatenateAudio(chunks: TTSChunkResult[]): Promise<string> {
-  if (chunks.length === 1) return chunks[0].dataUrl;
+  if (chunks.length === 1) {
+    // Store single chunk cleanly as a native Blob URL (outside V8 heap)
+    const binaryStr = atob(chunks[0].base64);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+    const blob = new Blob([bytes], { type: chunks[0].mimeType || 'audio/mpeg' });
+    const blobUrl = URL.createObjectURL(blob);
+    registerBlob(blobUrl, blob);
+    return blobUrl;
+  }
 
+  // Fast path: 24kHz CBR MP3 chunks (no Xing/ID3 headers) concatenate cleanly at byte level!
+  // Zero AudioContext RAM spike, full 24kHz quality, ~6-8x smaller than WAV!
+  const allMp3 = chunks.every((c) => c.mimeType.includes('mpeg') || c.mimeType.includes('mp3'));
+  if (allMp3) {
+    const parts: BlobPart[] = chunks.map((chunk) => {
+      const binaryStr = atob(chunk.base64);
+      const bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+      return bytes;
+    });
+    const mp3Blob = new Blob(parts, { type: 'audio/mpeg' });
+    const blobUrl = URL.createObjectURL(mp3Blob);
+    registerBlob(blobUrl, mp3Blob);
+    return blobUrl;
+  }
+
+  // Legacy WAV fallback
   try {
     const audioCtx = new AudioContext();
     const buffers: AudioBuffer[] = [];
@@ -163,12 +324,10 @@ async function concatenateAudio(chunks: TTSChunkResult[]): Promise<string> {
       buffers.push(audioBuffer);
     }
 
-    // Calculate total length
     const sampleRate = buffers[0].sampleRate;
     const numChannels = buffers[0].numberOfChannels;
     const totalLength = buffers.reduce((sum, b) => sum + b.length, 0);
 
-    // Create merged buffer
     const merged = audioCtx.createBuffer(numChannels, totalLength, sampleRate);
     for (let ch = 0; ch < numChannels; ch++) {
       const channelData = merged.getChannelData(ch);
@@ -179,12 +338,6 @@ async function concatenateAudio(chunks: TTSChunkResult[]): Promise<string> {
       }
     }
 
-    // Encode as WAV — return a blob URL instead of base64 data URL.
-    // MEMORY OPTIMIZATION: Previously we btoa-encoded the entire WAV buffer,
-    // creating a multi-MB base64 string on the V8 heap. Now we keep the binary
-    // data in native blob storage (outside V8 heap). The blobCache's
-    // registerBlob() ensures rehydrateForSave() can convert it back to base64
-    // when saving to IndexedDB.
     const wavBlob = audioBufferToWav(merged);
     const blobUrl = URL.createObjectURL(wavBlob);
     registerBlob(blobUrl, wavBlob);
@@ -197,11 +350,10 @@ async function concatenateAudio(chunks: TTSChunkResult[]): Promise<string> {
   }
 }
 
-/** Encode an AudioBuffer as a WAV Blob */
 function audioBufferToWav(buffer: AudioBuffer): Blob {
   const numChannels = buffer.numberOfChannels;
   const sampleRate = buffer.sampleRate;
-  const format = 1; // PCM
+  const format = 1;
   const bitDepth = 16;
 
   const bytesPerSample = bitDepth / 8;
@@ -211,7 +363,6 @@ function audioBufferToWav(buffer: AudioBuffer): Blob {
   const arrayBuffer = new ArrayBuffer(headerLength + dataLength);
   const view = new DataView(arrayBuffer);
 
-  // WAV header
   const writeString = (offset: number, str: string) => {
     for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
   };
@@ -229,7 +380,6 @@ function audioBufferToWav(buffer: AudioBuffer): Blob {
   writeString(36, 'data');
   view.setUint32(40, dataLength, true);
 
-  // Interleave channels into 16-bit PCM
   let offset = 44;
   for (let i = 0; i < buffer.length; i++) {
     for (let ch = 0; ch < numChannels; ch++) {
@@ -246,68 +396,61 @@ function audioBufferToWav(buffer: AudioBuffer): Blob {
 // MAIN STREAMING TTS FUNCTION
 // =============================================================================
 
-/**
- * Generate TTS for the given text with chunked pseudo-streaming.
- *
- * @param text         Full text to convert to speech
- * @param onChunkReady Called when each chunk's audio is ready (for sequential playback)
- * @param onAllDone    Called when all chunks are done and concatenated
- * @returns A handle with cancel() and finalAudio promise
- */
 export function streamTTS(
   text: string,
   onChunkReady: (chunk: TTSChunkResult) => void,
   onAllDone: (finalDataUrl: string) => void,
+  entities: Entity[] = []
 ): TTSStreamHandle {
   const abortController = new AbortController();
   let cancelled = false;
 
   const finalAudio = (async (): Promise<string | null> => {
     try {
-      const chunks = buildChunks(text);
-      console.log(`[TTS] Split into ${chunks.length} chunks:`, chunks.map(c => c.length + ' chars'));
-
-      // Fire all chunk requests in parallel
-      const promises = chunks.map((chunkText, i) =>
-        generateChunkTTS(chunkText, i, abortController.signal)
+      const narratorVoice = useImageGenStore.getState().tts.voice || 'Zephyr';
+      const segments = parseRoleSegments(text, narratorVoice, entities);
+      console.log(
+        `[TTS] Split into ${segments.length} multi-voice chunk(s):`,
+        segments.map((s) => `${s.speaker}(${s.voice}): ${s.text.length}c`)
       );
 
-      // Deliver chunks IN ORDER as they arrive — don't wait for all to finish.
-      // Each chunk resolves independently; we track which index to deliver next
-      // and flush any buffered later chunks once earlier ones arrive.
-      const results: (TTSChunkResult | null)[] = new Array(chunks.length).fill(null);
+      // Fire chunks in parallel with bounded concurrency (4 at a time) for low latency & stability
+      const results: (TTSChunkResult | null)[] = new Array(segments.length).fill(null);
       let nextToDeliver = 0;
 
       const deliverReady = () => {
         while (nextToDeliver < results.length && results[nextToDeliver] !== null) {
           if (cancelled) return;
-          onChunkReady(results[nextToDeliver]!);
+          const ready = results[nextToDeliver]!;
+          if (ready.dataUrl) onChunkReady(ready);
           nextToDeliver++;
         }
       };
 
-      // Attach .then to each promise to store result and try delivering
-      const wrappers = promises.map((p, i) =>
-        p.then((result) => {
-          results[i] = result;
+      const CONCURRENCY = 4;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < segments.length && !cancelled) {
+          const idx = cursor++;
+          try {
+            const result = await generateChunkTTS(segments[idx], idx, abortController.signal);
+            results[idx] = result;
+          } catch (err) {
+            if (!cancelled) console.error(`[TTS] Chunk ${idx} failed:`, err);
+            results[idx] = { index: idx, dataUrl: '', mimeType: '', base64: '' };
+          }
           deliverReady();
-        }).catch((err) => {
-          console.error(`[TTS] Chunk ${i} failed:`, err);
-          // Mark as a sentinel so we don't block delivery of later chunks
-          results[i] = { index: i, dataUrl: '', mimeType: '', base64: '' } as TTSChunkResult;
-          deliverReady();
-        })
-      );
+        }
+      };
 
-      // Wait for all to complete (they're already delivering as they arrive)
-      await Promise.all(wrappers);
+      const workers = Array.from({ length: Math.min(CONCURRENCY, segments.length) }, () => runWorker());
+      await Promise.all(workers);
+
       if (cancelled) return null;
 
-      // Filter out failed chunks (empty dataUrl) for concatenation
       const validResults = results.filter((r): r is TTSChunkResult => r !== null && r.dataUrl !== '');
       if (validResults.length === 0) return null;
 
-      // Concatenate all chunks into final audio
       const finalUrl = await concatenateAudio(validResults);
       if (!cancelled) onAllDone(finalUrl);
       return finalUrl;
@@ -330,10 +473,6 @@ export function streamTTS(
 // SEQUENTIAL PLAYBACK HELPER
 // =============================================================================
 
-/**
- * Plays TTS chunks sequentially using Howler. Call playNext() for each chunk
- * as it arrives. Each chunk starts playing as soon as the previous finishes.
- */
 export class TTSPlayer {
   private queue: string[] = [];
   private currentHowl: Howl | null = null;
@@ -345,9 +484,8 @@ export class TTSPlayer {
     this.volume = volume;
   }
 
-  /** Enqueue a chunk's data URL for playback. Starts immediately if nothing is playing. */
   enqueue(dataUrl: string) {
-    if (this.cancelled) return;
+    if (this.cancelled || !dataUrl) return;
     this.queue.push(dataUrl);
     if (!this.playing) this.playNext();
   }
@@ -366,30 +504,21 @@ export class TTSPlayer {
       format: ['wav', 'mp3', 'ogg'],
       volume: this.volume,
       onend: () => {
-        // MEMORY FIX: Explicitly unload the finished Howl instance to release
-        // its decoded audio buffer from Howler's internal cache. Without this,
-        // each played chunk retains ~2-5 MB of decoded PCM data in Web Audio
-        // buffers until the page is unloaded or stop() is called.
-        if (this.currentHowl) {
-          this.currentHowl.unload();
-        }
+        if (this.currentHowl) this.currentHowl.unload();
         this.currentHowl = null;
         this.playNext();
       },
       onloaderror: (_id: number, err: unknown) => {
         console.error('[TTSPlayer] Load error:', err);
-        if (this.currentHowl) {
-          this.currentHowl.unload();
-        }
+        if (this.currentHowl) this.currentHowl.unload();
         this.currentHowl = null;
-        this.playNext(); // skip to next chunk
+        this.playNext();
       },
     });
 
     this.currentHowl.play();
   }
 
-  /** Stop playback and clear the queue */
   stop() {
     this.cancelled = true;
     this.queue = [];
@@ -401,7 +530,6 @@ export class TTSPlayer {
     this.playing = false;
   }
 
-  /** Update volume on the currently playing howl */
   setVolume(vol: number) {
     this.volume = vol;
     if (this.currentHowl) this.currentHowl.volume(vol);

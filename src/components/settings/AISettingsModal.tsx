@@ -1,72 +1,62 @@
 /**
  * =============================================================================
- * AI SETTINGS MODAL — Server-Managed Configuration View
+ * AI SETTINGS MODAL — Antigravity Subscription + OpenRouter + Gemini Config
  * =============================================================================
  *
- * Displays the current AI configuration (provider, model, voice) and the
- * user's daily quota usage. API keys are managed by the admin and never
- * shown to regular users.
- *
- * For admin users, includes a link to the admin panel where keys can be
- * configured.
+ * Allows configuring:
+ *   - Story Writer LLM (Antigravity Helium/Hydrogen/Carbon/Neon, OpenRouter, Gemini)
+ *   - Image Generator (Antigravity Nano Banana 3, OpenRouter, Gemini)
+ *   - Chunked Multi-Voice TTS (OpenRouter google/gemini-3.8-flash-lite-tts, Gemini)
+ *   - Speech-to-Text ASR (OpenRouter google/gemini-3.1-flash-lite, Gemini)
+ *   - Optional OpenRouter / Gemini API keys (stored encrypted on server)
  *
  * =============================================================================
  */
 
 import React, { useState, useEffect } from 'react';
 import { Modal } from '../common/Modal';
-import { useNavigate } from 'react-router-dom';
 import {
   Image,
   MessageSquare,
   Volume2,
-  Shield,
+  Mic,
   CheckCircle,
   XCircle,
-  BarChart3,
-  ExternalLink,
+  Save,
+  Loader2,
+  KeyRound,
+  Sparkles,
 } from 'lucide-react';
 import { authFetch } from '@services/authService';
+import { useImageGenStore } from '@/stores/useImageGenStore';
 
-// =============================================================================
-// TYPES
-// =============================================================================
+interface AntigravityModel {
+  id: string;
+  name: string;
+  provider: string;
+}
 
 interface ServerConfig {
-  imageProvider: string;
-  imageModel: string;
-  imageEndpoint: string;
+  antigravityAvailable: boolean;
+  antigravityModels: AntigravityModel[];
   llmProvider: string;
   llmModel: string;
-  llmEndpoint: string;
+  imageProvider: string;
+  imageModel: string;
+  ttsProvider: string;
   ttsModel: string;
   ttsVoice: string;
+  asrProvider: string;
+  asrModel: string;
   defaultImageStyle: string;
-  hasImageKey: boolean;
+  hasOpenRouterKey: boolean;
+  hasGeminiKey: boolean;
   hasLlmKey: boolean;
+  hasImageKey: boolean;
   hasTtsKey: boolean;
+  hasAsrKey: boolean;
+  voices: string[];
 }
-
-interface UserLimits {
-  maxProjects: number;
-  dailyLlmTokens: number;
-  dailyImages: number;
-  dailyTtsSeconds: number;
-}
-
-// =============================================================================
-// PROVIDER DISPLAY NAMES
-// =============================================================================
-
-const PROVIDER_LABELS: Record<string, string> = {
-  bfl: 'Black Forest Labs (FLUX)',
-  gemini: 'Google Gemini',
-  'openai-compatible': 'OpenAI-Compatible',
-};
-
-// =============================================================================
-// COMPONENT
-// =============================================================================
 
 interface AISettingsModalProps {
   isOpen: boolean;
@@ -74,14 +64,32 @@ interface AISettingsModalProps {
 }
 
 export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
-  const navigate = useNavigate();
   const [config, setConfig] = useState<ServerConfig | null>(null);
-  const [limits, setLimits] = useState<UserLimits | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Fetch server config and user info when modal opens
+  // Editable fields
+  const [llmProvider, setLlmProvider] = useState('antigravity');
+  const [llmModel, setLlmModel] = useState('gemini-helium-medium');
+  const [imageProvider, setImageProvider] = useState('antigravity');
+  const [imageModel, setImageModel] = useState('nano-banana-3');
+  const [ttsProvider, setTtsProvider] = useState('openrouter');
+  const [ttsModel, setTtsModel] = useState('google/gemini-3.8-flash-lite-tts');
+  const [ttsVoice, setTtsVoice] = useState('Zephyr');
+  const [asrProvider, setAsrProvider] = useState('openrouter');
+  const [asrModel, setAsrModel] = useState('google/gemini-3.1-flash-lite');
+  const [defaultImageStyle, setDefaultImageStyle] = useState('');
+  const [openrouterKeyInput, setOpenrouterKeyInput] = useState('');
+  const [geminiKeyInput, setGeminiKeyInput] = useState('');
+
+  // Client-side TTS toggle
+  const ttsEnabled = useImageGenStore((s) => s.tts.enabled);
+  const updateTTS = useImageGenStore((s) => s.updateTTS);
+  const setStoreImageStyle = useImageGenStore((s) => s.setDefaultImageStyle);
+
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
@@ -89,23 +97,31 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
     async function fetchData() {
       setLoading(true);
       setError(null);
+      setSaveMsg(null);
       try {
         const [configRes, meRes] = await Promise.all([
           authFetch('/api/v2/ai/config'),
           authFetch('/api/v2/auth/me'),
         ]);
-
         if (!cancelled && configRes.ok) {
-          setConfig(await configRes.json());
+          const data: ServerConfig = await configRes.json();
+          setConfig(data);
+          setLlmProvider(data.llmProvider);
+          setLlmModel(data.llmModel);
+          setImageProvider(data.imageProvider);
+          setImageModel(data.imageModel);
+          setTtsProvider(data.ttsProvider);
+          setTtsModel(data.ttsModel);
+          setTtsVoice(data.ttsVoice);
+          setAsrProvider(data.asrProvider);
+          setAsrModel(data.asrModel);
+          setDefaultImageStyle(data.defaultImageStyle || '');
         }
         if (!cancelled && meRes.ok) {
           const meData = await meRes.json();
           setIsAdmin(!!meData.user?.is_admin);
-          if (meData.user?.limits) {
-            setLimits(meData.user.limits);
-          }
         }
-      } catch (err) {
+      } catch {
         if (!cancelled) setError('Failed to load AI configuration.');
       } finally {
         if (!cancelled) setLoading(false);
@@ -116,138 +132,377 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
     return () => { cancelled = true; };
   }, [isOpen]);
 
-  // ---- Render helper: status badge ----
+  async function handleSave() {
+    setSaving(true);
+    setError(null);
+    setSaveMsg(null);
+    try {
+      updateTTS({ voice: ttsVoice, model: ttsModel });
+      setStoreImageStyle(defaultImageStyle);
+
+      if (isAdmin) {
+        const payload: Record<string, string> = {
+          llmProvider,
+          llmModel,
+          imageProvider,
+          imageModel,
+          ttsProvider,
+          ttsModel,
+          ttsVoice,
+          asrProvider,
+          asrModel,
+          defaultImageStyle,
+        };
+        if (openrouterKeyInput.trim()) payload.openrouterApiKey = openrouterKeyInput.trim();
+        if (geminiKeyInput.trim()) payload.geminiApiKey = geminiKeyInput.trim();
+
+        const res = await authFetch('/api/v2/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        setOpenrouterKeyInput('');
+        setGeminiKeyInput('');
+        if (config) {
+          setConfig({
+            ...config,
+            ...data,
+            hasLlmKey: llmProvider === 'antigravity' ? config.antigravityAvailable : true,
+            hasImageKey: imageProvider === 'antigravity' ? config.antigravityAvailable : true,
+          });
+        }
+      }
+      setSaveMsg('Saved! New settings take effect immediately.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save configuration.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const StatusBadge = ({ active, label }: { active: boolean; label: string }) => (
-    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${
-      active ? 'bg-green-900/50 text-green-400 border border-green-700/50' : 'bg-red-900/30 text-red-400 border border-red-700/50'
+    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium ${
+      active
+        ? 'bg-emerald-900/50 text-emerald-300 border border-emerald-700/50'
+        : 'bg-red-900/30 text-red-400 border border-red-700/50'
     }`}>
-      {active ? <CheckCircle size={12} /> : <XCircle size={12} />}
+      {active ? <CheckCircle size={11} /> : <XCircle size={11} />}
       {label}
     </span>
   );
 
-  // ---- Render helper: config row ----
-  const ConfigRow = ({ label, value, fallback = 'Not configured' }: { label: string; value?: string; fallback?: string }) => (
-    <div className="flex justify-between items-center py-2 border-b border-gray-700/50 last:border-0">
-      <span className="text-gray-400 text-sm">{label}</span>
-      <span className="text-gray-100 text-sm font-mono">{value || fallback}</span>
-    </div>
-  );
+  const agyModels = config?.antigravityModels?.length
+    ? config.antigravityModels
+    : [
+        { id: 'gemini-helium-low', name: 'Gemini Helium (Low — Ultra Fast)', provider: 'Antigravity' },
+        { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium — Fast)', provider: 'Antigravity' },
+        { id: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)', provider: 'Antigravity' },
+        { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)', provider: 'Antigravity' },
+        { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)', provider: 'Antigravity' },
+        { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)', provider: 'Antigravity' },
+      ];
 
-  // ---- Render helper: quota bar ----
-  const QuotaBar = ({ label, used, limit, unit }: { label: string; used: number; limit: number; unit: string }) => {
-    const pct = limit > 0 ? Math.min((used / limit) * 100, 100) : 0;
-    const color = pct > 90 ? 'bg-red-500' : pct > 70 ? 'bg-yellow-500' : 'bg-blue-500';
-    return (
-      <div className="space-y-1">
-        <div className="flex justify-between text-sm">
-          <span className="text-gray-400">{label}</span>
-          <span className="text-gray-300">{used.toLocaleString()} / {limit.toLocaleString()} {unit}</span>
-        </div>
-        <div className="h-2 bg-gray-700 rounded-full overflow-hidden">
-          <div className={`h-full ${color} rounded-full transition-all`} style={{ width: `${pct}%` }} />
-        </div>
-      </div>
-    );
-  };
+  const voices = config?.voices?.length
+    ? config.voices
+    : ['Zephyr', 'Kore', 'Fenrir', 'Puck', 'Aoede', 'Charon', 'Leda', 'Orus', 'Sulafat', 'Achird'];
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title="AI Configuration">
-      <div className="space-y-6 p-1">
+    <Modal isOpen={isOpen} onClose={onClose} title="AI, Image, Voice (TTS) & Mic (ASR) Settings" size="lg">
+      <div className="space-y-5 p-1 max-h-[75vh] overflow-y-auto">
         {loading ? (
           <div className="flex items-center justify-center py-12">
-            <div className="w-8 h-8 border-3 border-gray-700 border-t-blue-500 rounded-full animate-spin" />
+            <Loader2 className="w-7 h-7 text-purple-400 animate-spin" />
           </div>
-        ) : error ? (
-          <div className="text-red-400 text-center py-8">{error}</div>
-        ) : config ? (
+        ) : (
           <>
-            {/* ==== Image Generation ==== */}
-            <section>
-              <div className="flex items-center gap-2 mb-3">
-                <Image size={18} className="text-blue-400" />
-                <h3 className="text-white font-semibold text-sm">Image Generation</h3>
-                <StatusBadge active={config.hasImageKey} label={config.hasImageKey ? 'Active' : 'No API Key'} />
+            {error && (
+              <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 text-xs">
+                {error}
               </div>
-              <div className="bg-gray-800/50 rounded-lg p-3">
-                <ConfigRow label="Provider" value={PROVIDER_LABELS[config.imageProvider] || config.imageProvider} />
-                <ConfigRow label="Model" value={config.imageModel} />
-                {config.defaultImageStyle && (
-                  <div className="pt-2 mt-2 border-t border-gray-700/50">
-                    <span className="text-gray-500 text-xs">Default Style</span>
-                    <p className="text-gray-300 text-xs mt-1 italic">{config.defaultImageStyle}</p>
-                  </div>
-                )}
+            )}
+            {saveMsg && (
+              <div className="p-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs">
+                {saveMsg}
               </div>
-            </section>
+            )}
 
-            {/* ==== LLM / Writer ==== */}
-            <section>
-              <div className="flex items-center gap-2 mb-3">
-                <MessageSquare size={18} className="text-purple-400" />
-                <h3 className="text-white font-semibold text-sm">Story Writer (LLM)</h3>
-                <StatusBadge active={config.hasLlmKey} label={config.hasLlmKey ? 'Active' : 'No API Key'} />
-              </div>
-              <div className="bg-gray-800/50 rounded-lg p-3">
-                <ConfigRow label="Provider" value={PROVIDER_LABELS[config.llmProvider] || config.llmProvider} />
-                <ConfigRow label="Model" value={config.llmModel} />
-              </div>
-            </section>
-
-            {/* ==== TTS ==== */}
-            <section>
-              <div className="flex items-center gap-2 mb-3">
-                <Volume2 size={18} className="text-green-400" />
-                <h3 className="text-white font-semibold text-sm">Text-to-Speech</h3>
-                <StatusBadge active={config.hasTtsKey} label={config.hasTtsKey ? 'Active' : 'No API Key'} />
-              </div>
-              <div className="bg-gray-800/50 rounded-lg p-3">
-                <ConfigRow label="Model" value={config.ttsModel} />
-                <ConfigRow label="Voice" value={config.ttsVoice} />
-              </div>
-            </section>
-
-            {/* ==== Daily Quota ==== */}
-            {limits && (
-              <section>
-                <div className="flex items-center gap-2 mb-3">
-                  <BarChart3 size={18} className="text-yellow-400" />
-                  <h3 className="text-white font-semibold text-sm">Your Daily Quota</h3>
+            {/* Antigravity Subscription Banner */}
+            <div className="p-3 rounded-xl bg-purple-950/30 border border-purple-500/30 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-5 h-5 text-purple-400 flex-shrink-0" />
+                <div>
+                  <p className="text-sm font-semibold text-white">Antigravity Subscription</p>
+                  <p className="text-xs text-gray-400">
+                    Gemini Helium / 4 Hydrogen / Carbon / Neon + Nano Banana 3 images
+                  </p>
                 </div>
-                <div className="bg-gray-800/50 rounded-lg p-4 space-y-3">
-                  <QuotaBar label="LLM Tokens" used={0} limit={limits.dailyLlmTokens} unit="tokens" />
-                  <QuotaBar label="Image Generations" used={0} limit={limits.dailyImages} unit="images" />
-                  <QuotaBar label="TTS Audio" used={0} limit={limits.dailyTtsSeconds} unit="sec" />
-                  <p className="text-gray-500 text-xs mt-2">Quotas reset daily at midnight UTC.</p>
+              </div>
+              <StatusBadge
+                active={!!config?.antigravityAvailable}
+                label={config?.antigravityAvailable ? 'Connected' : 'Unavailable'}
+              />
+            </div>
+
+            {/* 1. Story Writer LLM */}
+            <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <MessageSquare size={16} className="text-purple-400" />
+                  <h3 className="text-sm font-semibold text-white">Story Writer (LLM)</h3>
+                </div>
+                <StatusBadge active={!!config?.hasLlmKey} label={config?.hasLlmKey ? 'Ready' : 'No Key'} />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Provider</label>
+                  <select
+                    value={llmProvider}
+                    disabled={!isAdmin}
+                    onChange={(e) => {
+                      const p = e.target.value;
+                      setLlmProvider(p);
+                      if (p === 'antigravity') setLlmModel('gemini-helium-medium');
+                      else if (p === 'openrouter') setLlmModel('google/gemini-2.5-flash');
+                      else if (p === 'gemini') setLlmModel('gemini-2.5-flash');
+                    }}
+                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
+                  >
+                    <option value="antigravity">Antigravity Subscription (Helium / Hydrogen / Neon)</option>
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="gemini">Google Gemini API (Direct)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Model</label>
+                  {llmProvider === 'antigravity' ? (
+                    <select
+                      value={llmModel}
+                      disabled={!isAdmin}
+                      onChange={(e) => setLlmModel(e.target.value)}
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
+                    >
+                      {agyModels.map((m) => (
+                        <option key={m.id} value={m.id}>{m.name} ({m.id})</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={llmModel}
+                      disabled={!isAdmin}
+                      onChange={(e) => setLlmModel(e.target.value)}
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white font-mono"
+                    />
+                  )}
+                </div>
+              </div>
+            </section>
+
+            {/* 2. Image Generation */}
+            <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Image size={16} className="text-blue-400" />
+                  <h3 className="text-sm font-semibold text-white">Scene, Portrait &amp; Style Sheet Images</h3>
+                </div>
+                <StatusBadge active={!!config?.hasImageKey} label={config?.hasImageKey ? 'Ready' : 'No Key'} />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Provider</label>
+                  <select
+                    value={imageProvider}
+                    disabled={!isAdmin}
+                    onChange={(e) => {
+                      const p = e.target.value;
+                      setImageProvider(p);
+                      if (p === 'antigravity') setImageModel('nano-banana-3');
+                      else if (p === 'openrouter') setImageModel('google/gemini-2.5-flash-image-preview');
+                      else if (p === 'gemini') setImageModel('gemini-3.1-flash-image-preview');
+                    }}
+                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
+                  >
+                    <option value="antigravity">Antigravity Subscription (Nano Banana 3)</option>
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="gemini">Google Gemini API (Direct)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Model</label>
+                  <input
+                    type="text"
+                    value={imageModel}
+                    disabled={!isAdmin}
+                    onChange={(e) => setImageModel(e.target.value)}
+                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-gray-400 mb-1">Default Visual Style</label>
+                <input
+                  type="text"
+                  value={defaultImageStyle}
+                  onChange={(e) => setDefaultImageStyle(e.target.value)}
+                  className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
+                  placeholder="cinematic film still, natural lighting..."
+                />
+              </div>
+            </section>
+
+            {/* 3. TTS + ASR */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Volume2 size={16} className="text-emerald-400" />
+                    <h3 className="text-sm font-semibold text-white">Voice (TTS)</h3>
+                  </div>
+                  <StatusBadge active={!!config?.hasTtsKey} label={config?.hasTtsKey ? 'Ready' : 'No Key'} />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-gray-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={ttsEnabled}
+                    onChange={(e) => updateTTS({ enabled: e.target.checked })}
+                  />
+                  <span>Auto-narrate scenes (chunked multi-voice)</span>
+                </label>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">TTS Provider</label>
+                  <select
+                    value={ttsProvider}
+                    disabled={!isAdmin}
+                    onChange={(e) => {
+                      const p = e.target.value;
+                      setTtsProvider(p);
+                      setTtsModel(p === 'openrouter' ? 'google/gemini-3.8-flash-lite-tts' : 'gemini-2.5-flash-preview-tts');
+                    }}
+                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="openrouter">OpenRouter (Gemini 3.8 Flash Lite TTS)</option>
+                    <option value="gemini">Google Gemini API (Direct)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Narrator Voice</label>
+                  <select
+                    value={ttsVoice}
+                    onChange={(e) => setTtsVoice(e.target.value)}
+                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  >
+                    {voices.map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                </div>
+              </section>
+
+              <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Mic size={16} className="text-amber-400" />
+                    <h3 className="text-sm font-semibold text-white">Speech Input (ASR)</h3>
+                  </div>
+                  <StatusBadge active={!!config?.hasAsrKey} label={config?.hasAsrKey ? 'Ready' : 'No Key'} />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">ASR Provider</label>
+                  <select
+                    value={asrProvider}
+                    disabled={!isAdmin}
+                    onChange={(e) => {
+                      const p = e.target.value;
+                      setAsrProvider(p);
+                      setAsrModel(p === 'openrouter' ? 'google/gemini-3.1-flash-lite' : 'gemini-2.5-flash-lite');
+                    }}
+                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="openrouter">OpenRouter (Gemini 3.1 Flash Lite)</option>
+                    <option value="gemini">Google Gemini API (Direct)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">ASR Model</label>
+                  <input
+                    type="text"
+                    value={asrModel}
+                    disabled={!isAdmin}
+                    onChange={(e) => setAsrModel(e.target.value)}
+                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                  />
+                </div>
+              </section>
+            </div>
+
+            {/* 4. Optional API Keys (Admin) */}
+            {isAdmin && (
+              <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
+                <div className="flex items-center gap-2">
+                  <KeyRound size={15} className="text-gray-400" />
+                  <h3 className="text-xs font-semibold text-gray-200 uppercase tracking-wide">
+                    API Keys (Encrypted on Server — leave blank to keep current)
+                  </h3>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-gray-400 mb-1">
+                      OpenRouter Key {config?.hasOpenRouterKey ? '(Configured ✓)' : '(Not set)'}
+                    </label>
+                    <input
+                      type="password"
+                      value={openrouterKeyInput}
+                      onChange={(e) => setOpenrouterKeyInput(e.target.value)}
+                      placeholder="sk-or-v1-..."
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-gray-400 mb-1">
+                      Google Gemini Key {config?.hasGeminiKey ? '(Configured ✓)' : '(Optional)'}
+                    </label>
+                    <input
+                      type="password"
+                      value={geminiKeyInput}
+                      onChange={(e) => setGeminiKeyInput(e.target.value)}
+                      placeholder="AIza..."
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                    />
+                  </div>
                 </div>
               </section>
             )}
 
-            {/* ==== Admin Link ==== */}
-            {isAdmin && (
-              <div className="border-t border-gray-700 pt-4">
-                <button
-                  onClick={() => { onClose(); navigate('/admin/config'); }}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition-colors"
-                >
-                  <Shield size={16} />
-                  Open Admin Panel
-                  <ExternalLink size={14} />
-                </button>
-                <p className="text-gray-500 text-xs text-center mt-2">
-                  Configure API keys, models, and user limits in the admin panel.
-                </p>
-              </div>
-            )}
-
-            {/* ==== Info note for regular users ==== */}
-            {!isAdmin && (
-              <p className="text-gray-500 text-xs text-center border-t border-gray-700 pt-3">
-                AI configuration is managed by your administrator. Contact them to change providers or increase quotas.
-              </p>
-            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={onClose}
+                className="px-4 py-2 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 text-xs sm:text-sm"
+              >
+                Close
+              </button>
+              <button
+                onClick={handleSave}
+                disabled={saving}
+                className="px-5 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5"
+              >
+                {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                Save Settings
+              </button>
+            </div>
           </>
-        ) : null}
+        )}
       </div>
     </Modal>
   );

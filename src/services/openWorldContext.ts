@@ -363,12 +363,13 @@ function categorizeEntities(
 
 function formatEntitySummary(entity: Entity): string {
   const summary = entity.summary || entity.description?.slice(0, 150) || 'No description';
-  // Flag entities missing a reference image so the writer LLM knows to
-  // include them in generateEntityImages for visual consistency.
+  const pcTag = entity.isPlayerCharacter ? ' [PLAYER CHARACTER]' : '';
+  const voiceTag = entity.ttsVoice ? ` [Voice: ${entity.ttsVoice}]` : '';
+  const sheetTag = entity.styleSheetImage ? ' [Has Style Sheet]' : '';
   const imageWarning = !entity.referenceImage
     ? ' [⚠ NO REFERENCE IMAGE — include in generateEntityImages]'
     : '';
-  return `  [${entity.id}] ${entity.category}: ${entity.name} — ${summary}${imageWarning}`;
+  return `  [${entity.id}] ${entity.category}: ${entity.name}${pcTag}${voiceTag}${sheetTag} — ${summary}${imageWarning}`;
 }
 
 /**
@@ -377,8 +378,9 @@ function formatEntitySummary(entity: Entity): string {
  */
 function formatEntityFull(entity: Entity): string {
   const lines = [
-    `### ${entity.category.toUpperCase()}: ${entity.name} [${entity.id}]`,
+    `### ${entity.category.toUpperCase()}: ${entity.name} [${entity.id}]${entity.isPlayerCharacter ? ' (PLAYER CHARACTER)' : ''}`,
   ];
+  if (entity.ttsVoice) lines.push(`TTS Voice: ${entity.ttsVoice}`);
   // Alert the writer LLM when an entity has no reference image.
   // The system will auto-generate one before the scene image, but the LLM
   // should also include a generateEntityImages entry with a detailed prompt

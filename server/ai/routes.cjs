@@ -1,140 +1,276 @@
 /**
  * =============================================================================
- * AI ROUTES — Server-Managed AI API Endpoints
+ * AI ROUTES — Multi-Provider Server-Managed AI Endpoints
  * =============================================================================
  *
- * Express router that proxies all AI service calls (image generation, LLM chat,
- * TTS synthesis, audio transcription) through the server, using centralized
- * API keys stored in the admin_config table.
- *
- * This replaces the previous architecture where each browser client stored and
- * sent its own API keys. Now:
- *   - API keys are stored encrypted in the database (admin_config table).
- *   - Users never see or handle API keys.
- *   - Every call is authenticated, quota-checked, and usage-logged.
- *   - The admin configures providers/models/keys through the admin panel.
- *
- * Endpoints:
- *   POST /generate-image   — Generate an image via BFL, Gemini, or OpenAI-compatible
- *   POST /generate-tts     — Generate TTS audio via Gemini
- *   POST /chat             — LLM chat with SSE streaming
- *   POST /chat-reset       — Reset per-user chat history
- *   POST /transcribe-audio — Speech-to-text via Gemini multimodal
- *   GET  /config           — Returns non-secret config to frontend
- *
- * All routes require authentication (requireAuth applied at mount level in index.cjs).
+ * Supports:
+ *   - Antigravity Subscription (`agy` CLI): Gemini Helium / 4 Hydrogen / Carbon / Neon
+ *     for ultra-fast storytelling + Nano Banana 3 (`image-generator`) for scenes,
+ *     character portraits, and multi-angle Character Reference Style Sheets.
+ *   - OpenRouter: `google/gemini-3.8-flash-lite-tts` for chunked multi-voice TTS,
+ *     `google/gemini-3.1-flash-lite` for ASR speech-to-text, plus LLM/Image fallback.
+ *   - Google Gemini API (Direct): LLM, Image, TTS, and ASR via Gemini API key.
+ *   - OpenAI-compatible / HyprLab / BFL legacy providers.
  *
  * =============================================================================
  */
 
 const express = require('express');
-const { getDb } = require('../db.cjs');
-const { decrypt, getMasterKey } = require('../utils/crypto.cjs');
+const { execFile, spawn } = require('node:child_process');
+const { promisify } = require('node:util');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { randomBytes } = require('node:crypto');
+
+const { getDb, saveDb } = require('../db.cjs');
+const { encrypt, decrypt, getMasterKey } = require('../utils/crypto.cjs');
 const { checkQuota } = require('./quotaCheck.cjs');
 const { logUsage } = require('./usageLogger.cjs');
+const { agyAvailable, agyCatalog, agyChat, agyGenerateImage } = require('./antigravity.cjs');
 
+const execFileAsync = promisify(execFile);
 const router = express.Router();
 
-// ---------------------------------------------------------------------------
-// Per-User Chat History Storage
-// ---------------------------------------------------------------------------
+const FFMPEG_BIN = fs.existsSync('/usr/local/bin/ffmpeg') ? '/usr/local/bin/ffmpeg' : 'ffmpeg';
 
-/**
- * In-memory chat histories keyed by userId.
- *
- * Unlike the old vite.config.ts approach that used a single global chatHistory
- * array, this is per-user so multiple logged-in users can chat simultaneously
- * without their conversations mixing.
- *
- * The histories live in server memory and are lost on server restart.
- * This is intentional — chat history is ephemeral and transient.
- *
- * @type {Map<string, Array<{role: string, content: string}>>}
- */
+// Per-user ephemeral chat histories
 const chatHistories = new Map();
-
-/**
- * Per-user storyteller chat histories (separate from the editor chat).
- * @type {Map<string, Array<{role: string, content: string}>>}
- */
 const storytellerHistories = new Map();
+
+// Valid Gemini TTS voices supported by OpenRouter google/gemini-3.8-flash-lite-tts & Gemini API
+const GEMINI_TTS_VOICES = new Set([
+  'Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede',
+  'Callirrhoe', 'Autonoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba',
+  'Despina', 'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar',
+  'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi',
+  'Vindemiatrix', 'Sadachbia', 'Sadaltager', 'Sulafat',
+]);
 
 // ---------------------------------------------------------------------------
 // Config Helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Reads a configuration value from the admin_config table.
- *
- * If the value is marked as a secret (is_secret = 1), it is decrypted
- * using the master encryption key before being returned.
- *
- * @param {import('sql.js').Database} db - The database instance.
- * @param {string} key - The config key to look up (e.g., 'image_api_key').
- * @returns {string|null} The config value (decrypted if secret), or null if not found.
- */
 function getConfig(db, key) {
-  const result = db.exec(
-    'SELECT value, is_secret FROM admin_config WHERE key = ?',
-    [key]
-  );
-
-  if (result.length === 0 || result[0].values.length === 0) {
-    return null;
-  }
-
+  const result = db.exec('SELECT value, is_secret FROM admin_config WHERE key = ?', [key]);
+  if (result.length === 0 || result[0].values.length === 0) return null;
   const [value, isSecret] = result[0].values[0];
-
   if (isSecret) {
     try {
-      const masterKey = getMasterKey();
-      return decrypt(value, masterKey);
+      return decrypt(value, getMasterKey());
     } catch (err) {
       console.error(`[AI] Failed to decrypt config "${key}":`, err.message);
       return null;
     }
   }
-
   return value;
 }
 
-/**
- * Reads multiple config values at once, reducing repetitive DB queries.
- *
- * @param {import('sql.js').Database} db - The database instance.
- * @param {string[]} keys - Array of config keys to fetch.
- * @returns {Record<string, string|null>} Object mapping each key to its value (or null).
- */
+function setConfig(db, key, value, isSecret = false) {
+  const now = Date.now();
+  const stored = isSecret ? encrypt(String(value), getMasterKey()) : String(value);
+  db.run(
+    `INSERT INTO admin_config (key, value, is_secret, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_secret = excluded.is_secret, updated_at = excluded.updated_at`,
+    [key, stored, isSecret ? 1 : 0, now]
+  );
+}
+
 function getConfigMultiple(db, keys) {
-  const result = {};
-  for (const key of keys) {
-    result[key] = getConfig(db, key);
+  const out = {};
+  for (const k of keys) out[k] = getConfig(db, k);
+  return out;
+}
+
+/**
+ * Resolve effective runtime AI config combining DB admin_config with .env defaults.
+ */
+function resolveRuntimeConfig(db) {
+  const cfg = getConfigMultiple(db, [
+    'llm_provider', 'llm_model', 'llm_api_key', 'llm_endpoint',
+    'image_provider', 'image_model', 'image_api_key', 'image_endpoint',
+    'tts_provider', 'tts_model', 'tts_voice', 'tts_api_key', 'tts_endpoint',
+    'asr_provider', 'asr_model', 'asr_api_key', 'asr_endpoint',
+    'openrouter_api_key', 'gemini_api_key',
+    'default_image_style',
+  ]);
+
+  const openrouterKey = cfg.openrouter_api_key || process.env.OPENROUTER_API_KEY || '';
+  const geminiKey = cfg.gemini_api_key || process.env.GEMINI_API_KEY || '';
+  const hasAgy = agyAvailable();
+
+  const llmProvider = cfg.llm_provider || process.env.DREAME_LLM_PROVIDER || (hasAgy ? 'antigravity' : (openrouterKey ? 'openrouter' : 'gemini'));
+  const llmModel = cfg.llm_model || process.env.DREAME_LLM_MODEL || (
+    llmProvider === 'antigravity' ? 'gemini-helium-medium'
+      : llmProvider === 'openrouter' ? 'google/gemini-2.5-flash'
+        : 'gemini-2.5-flash'
+  );
+  const llmEndpoint = cfg.llm_endpoint || (
+    llmProvider === 'openrouter' ? 'https://openrouter.ai/api/v1'
+      : llmProvider === 'gemini' ? 'https://generativelanguage.googleapis.com/v1beta'
+        : 'https://openrouter.ai/api/v1'
+  );
+  const llmApiKey = cfg.llm_api_key || (
+    llmProvider === 'openrouter' ? openrouterKey
+      : llmProvider === 'gemini' ? geminiKey
+        : openrouterKey || geminiKey
+  );
+
+  const imageProvider = cfg.image_provider || process.env.DREAME_IMAGE_PROVIDER || (hasAgy ? 'antigravity' : (openrouterKey ? 'openrouter' : 'gemini'));
+  const imageModel = cfg.image_model || process.env.DREAME_IMAGE_MODEL || (
+    imageProvider === 'antigravity' ? 'nano-banana-3'
+      : imageProvider === 'openrouter' ? 'google/gemini-2.5-flash-image-preview'
+        : 'gemini-3.1-flash-image-preview'
+  );
+  const imageEndpoint = cfg.image_endpoint || (
+    imageProvider === 'openrouter' ? 'https://openrouter.ai/api/v1'
+      : 'https://api.bfl.ai/v1'
+  );
+  const imageApiKey = cfg.image_api_key || (
+    imageProvider === 'openrouter' ? openrouterKey
+      : imageProvider === 'gemini' ? geminiKey
+        : openrouterKey || geminiKey
+  );
+
+  const ttsProvider = cfg.tts_provider || process.env.DREAME_TTS_PROVIDER || (openrouterKey ? 'openrouter' : 'gemini');
+  const ttsModel = cfg.tts_model || process.env.DREAME_TTS_MODEL || (
+    ttsProvider === 'openrouter' ? 'google/gemini-3.8-flash-lite-tts' : 'gemini-2.5-flash-preview-tts'
+  );
+  const ttsVoice = cfg.tts_voice || 'Zephyr';
+  const ttsApiKey = cfg.tts_api_key || (ttsProvider === 'openrouter' ? openrouterKey : geminiKey);
+
+  const asrProvider = cfg.asr_provider || process.env.DREAME_ASR_PROVIDER || (openrouterKey ? 'openrouter' : 'gemini');
+  const asrModel = cfg.asr_model || process.env.DREAME_ASR_MODEL || (
+    asrProvider === 'openrouter' ? 'google/gemini-3.1-flash-lite' : 'gemini-2.5-flash-lite'
+  );
+  const asrApiKey = cfg.asr_api_key || (asrProvider === 'openrouter' ? openrouterKey : geminiKey);
+
+  const defaultImageStyle = cfg.default_image_style
+    || 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic';
+
+  return {
+    hasAgy,
+    openrouterKey,
+    geminiKey,
+    llmProvider, llmModel, llmEndpoint, llmApiKey,
+    imageProvider, imageModel, imageEndpoint, imageApiKey,
+    ttsProvider, ttsModel, ttsVoice, ttsApiKey,
+    asrProvider, asrModel, asrApiKey,
+    defaultImageStyle,
+  };
+}
+
+function normalizeVoiceName(voice, fallback = 'Zephyr') {
+  if (!voice || typeof voice !== 'string') return fallback;
+  const trimmed = voice.trim();
+  if (GEMINI_TTS_VOICES.has(trimmed)) return trimmed;
+  // Case-insensitive match
+  for (const v of GEMINI_TTS_VOICES) {
+    if (v.toLowerCase() === trimmed.toLowerCase()) return v;
   }
-  return result;
+  return fallback;
+}
+
+/**
+ * Wrap raw 16-bit mono PCM buffer into a browser-playable WAV buffer.
+ */
+function pcmToWav(pcmBuf, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = pcmBuf.length;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmBuf]);
+}
+
+/**
+ * Encode a WAV buffer to compact 24kHz mono 96kbps CBR MP3 via ffmpeg stdin/stdout pipe.
+ * Strips Xing/ID3 headers so multiple chunks can be cleanly byte-concatenated into
+ * one seamless 24kHz MP3 file on the client without decoding to PCM/WAV.
+ */
+function wavToMp324k(wavBuf) {
+  return new Promise((resolve, reject) => {
+    const ff = spawn(FFMPEG_BIN, [
+      '-hide_banner', '-loglevel', 'error',
+      '-i', 'pipe:0',
+      '-ar', '24000',
+      '-ac', '1',
+      '-c:a', 'libmp3lame',
+      '-b:a', '96k',
+      '-write_xing', '0',
+      '-id3v2_version', '0',
+      '-f', 'mp3',
+      'pipe:1',
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    const err = [];
+    const timer = setTimeout(() => {
+      try { ff.kill('SIGKILL'); } catch {}
+      reject(new Error('ffmpeg MP3 encoding timed out'));
+    }, 15_000);
+    ff.stdout.on('data', (d) => out.push(d));
+    ff.stderr.on('data', (d) => err.push(d));
+    ff.on('error', (e) => { clearTimeout(timer); reject(e); });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      const mp3Buf = Buffer.concat(out);
+      if (code !== 0 || mp3Buf.length < 128) {
+        reject(new Error(`ffmpeg mp3 failed (${code}): ${Buffer.concat(err).toString('utf8').slice(0, 200)}`));
+        return;
+      }
+      resolve(mp3Buf);
+    });
+    ff.stdin.on('error', () => {});
+    ff.stdin.end(wavBuf);
+  });
+}
+
+/**
+ * Convert arbitrary recorded audio (webm/opus/mp4/ogg) to 16kHz mono WAV via ffmpeg
+ * so OpenRouter `input_audio` accepts it reliably across every browser.
+ */
+async function transcodeToWavBase64(audioBase64, mimeType = 'audio/webm') {
+  if (mimeType.includes('wav')) return { base64: audioBase64, format: 'wav' };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dreame-asr-'));
+  try {
+    const ext = mimeType.includes('mp4') || mimeType.includes('m4a') ? 'm4a'
+      : mimeType.includes('ogg') ? 'ogg'
+        : mimeType.includes('mp3') || mimeType.includes('mpeg') ? 'mp3'
+          : 'webm';
+    const inFile = path.join(tmpDir, `in.${ext}`);
+    const outFile = path.join(tmpDir, 'out.wav');
+    fs.writeFileSync(inFile, Buffer.from(audioBase64, 'base64'));
+    await execFileAsync(FFMPEG_BIN, [
+      '-y', '-i', inFile, '-ac', '1', '-ar', '16000', '-f', 'wav', outFile,
+    ], { timeout: 25_000 });
+    const wavBuf = fs.readFileSync(outFile);
+    return { base64: wavBuf.toString('base64'), format: 'wav' };
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 // ---------------------------------------------------------------------------
-// POST /generate-image — Image Generation
+// POST /generate-image — Image Generation (Scenes, Portraits, Style Sheets)
 // ---------------------------------------------------------------------------
 
-/**
- * Generates an image using the admin-configured provider (BFL, Gemini, or OpenAI-compatible).
- *
- * The logic is copied from vite.config.ts but reads API keys and provider settings
- * from admin_config instead of the request body. Reference images are still sent
- * by the client since they're project-specific data, not configuration.
- *
- * Request body:
- *   { prompt: string, width?: number, height?: number, referenceImages?: string[] }
- *
- * Response:
- *   { dataUrl: string } — base64 data URL of the generated image
- */
 router.post('/generate-image', async (req, res) => {
   try {
     const userId = req.userId;
 
-    // --- Quota check ---
     const quota = await checkQuota(userId, 'image');
     if (!quota.allowed) {
       return res.status(429).json({
@@ -147,66 +283,144 @@ router.post('/generate-image', async (req, res) => {
     }
 
     const db = await getDb();
+    const rt = resolveRuntimeConfig(db);
 
-    // Read provider config from admin_config.
-    const config = getConfigMultiple(db, [
-      'image_provider', 'image_model', 'image_api_key', 'image_endpoint',
-    ]);
-
-    const provider = config.image_provider || 'bfl';
-    const model = config.image_model || 'flux-pro-1.1';
-    const apiKey = config.image_api_key;
-    const endpoint = config.image_endpoint || 'https://api.bfl.ai/v1';
-
-    if (!apiKey) {
-      return res.status(503).json({
-        error: 'Image generation not configured. Admin needs to set an API key in the admin panel.',
-      });
-    }
-
-    // Parse request body.
     const {
       prompt,
       width = 1280,
       height = 720,
+      aspectRatio = null,
       referenceImages = [],
-    } = req.body;
+      previousSceneImage = null,
+      mode = 'scene', // 'scene' | 'portrait' | 'stylesheet'
+      providerOverride = null,
+      modelOverride = null,
+    } = req.body || {};
 
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt is required.' });
     }
 
+    const provider = providerOverride || rt.imageProvider;
+    const model = modelOverride || rt.imageModel;
+    const apiKey = rt.imageApiKey;
+    const endpoint = rt.imageEndpoint;
+
+    // Normalize reference images: accept string[] OR { dataUrl, label }[]
+    const normalizedRefs = [];
+    for (let i = 0; i < (referenceImages || []).length; i++) {
+      const r = referenceImages[i];
+      if (typeof r === 'string' && r.startsWith('data:image/')) {
+        normalizedRefs.push({ dataUrl: r, label: `Reference #${i + 1}` });
+      } else if (r && typeof r === 'object' && typeof r.dataUrl === 'string' && r.dataUrl.startsWith('data:image/')) {
+        normalizedRefs.push({ dataUrl: r.dataUrl, label: r.label || `Reference #${i + 1}` });
+      }
+    }
+
+    const prevSceneDataUrl = (typeof previousSceneImage === 'string' && previousSceneImage.startsWith('data:image/'))
+      ? previousSceneImage
+      : null;
+
     let dataUrl;
 
-    if (provider === 'gemini') {
-      // ─── Google Gemini Image Generation ────────────────────────────
-      const geminiModel = model || 'gemini-3.1-flash-image-preview';
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`;
+    if (provider === 'antigravity') {
+      const result = await agyGenerateImage({
+        prompt,
+        width,
+        height,
+        aspect: aspectRatio,
+        refs: normalizedRefs,
+        previousSceneImage: prevSceneDataUrl,
+        mode,
+        model: model || 'nano-banana-3',
+      });
+      dataUrl = result.dataUrl;
 
-      // Build multimodal parts: reference images first, then text prompt.
+    } else if (provider === 'openrouter') {
+      const key = rt.openrouterKey || apiKey;
+      if (!key) {
+        return res.status(503).json({ error: 'OpenRouter API key not configured for image generation.' });
+      }
+      const orModel = model.includes('/') ? model : 'google/gemini-2.5-flash-image-preview';
       const contentParts = [];
+      for (const ref of normalizedRefs) {
+        contentParts.push({ type: 'text', text: `[${ref.label}]` });
+        contentParts.push({ type: 'image_url', image_url: { url: ref.dataUrl } });
+      }
+      if (prevSceneDataUrl) {
+        contentParts.push({ type: 'text', text: '[Previous Scene Image — keep visual continuity]' });
+        contentParts.push({ type: 'image_url', image_url: { url: prevSceneDataUrl } });
+      }
+      const modePrefix = mode === 'stylesheet'
+        ? 'Generate a 4-view full-body video game character turnaround reference sheet (front, three-quarter, side, back) on a neutral studio background matching the reference portrait exactly: '
+        : 'Generate a high-quality image matching all provided character/object/location reference images: ';
+      contentParts.push({ type: 'text', text: `${modePrefix}${prompt}` });
 
-      let refImagesIncluded = 0;
-      for (const refImg of referenceImages) {
-        if (!refImg || !refImg.startsWith('data:')) continue;
-        const match = refImg.match(/^data:([^;]+);base64,(.+)$/);
-        if (match) {
-          contentParts.push({ inlineData: { mimeType: match[1], data: match[2] } });
-          refImagesIncluded++;
+      const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${key}`,
+          'HTTP-Referer': 'https://dream-e.local',
+          'X-Title': 'Dream-E',
+        },
+        body: JSON.stringify({
+          model: orModel,
+          modalities: ['image', 'text'],
+          messages: [{ role: 'user', content: contentParts }],
+        }),
+      });
+      if (!orRes.ok) {
+        const errText = await orRes.text();
+        return res.status(502).json({ error: `OpenRouter image error (${orRes.status}): ${errText.slice(0, 300)}` });
+      }
+      const orData = await orRes.json();
+      const msg = orData.choices?.[0]?.message;
+      const imgUrl = msg?.images?.[0]?.image_url?.url
+        || (Array.isArray(msg?.content) ? msg.content.find((p) => p.type === 'image_url')?.image_url?.url : null);
+      if (!imgUrl) {
+        return res.status(502).json({ error: 'OpenRouter returned no image.' });
+      }
+      dataUrl = imgUrl;
+
+    } else if (provider === 'gemini') {
+      const key = rt.geminiKey || apiKey;
+      if (!key) {
+        return res.status(503).json({ error: 'Gemini API key not configured for image generation.' });
+      }
+      const geminiModel = model || 'gemini-3.1-flash-image-preview';
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${key}`;
+
+      const contentParts = [];
+      for (const ref of normalizedRefs) {
+        const m = ref.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        if (m) {
+          contentParts.push({ text: `[${ref.label}]` });
+          contentParts.push({ inlineData: { mimeType: m[1], data: m[2] } });
+        }
+      }
+      if (prevSceneDataUrl) {
+        const m = prevSceneDataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        if (m) {
+          contentParts.push({ text: '[Previous Scene Image — keep visual continuity]' });
+          contentParts.push({ inlineData: { mimeType: m[1], data: m[2] } });
         }
       }
 
-      contentParts.push({
-        text: refImagesIncluded > 0
-          ? `IMPORTANT: The ${refImagesIncluded} reference image(s) above show the exact appearance of characters/locations in this story. You MUST closely match their physical features, clothing, hair color, facial structure, and overall style in the generated image. Generate a new scene image: ${prompt}`
-          : `Generate an image: ${prompt}`,
-      });
+      const modePrefix = mode === 'stylesheet'
+        ? 'Generate a 4-view full-body video game character turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background, clearly showing face, hairstyle, body build, proportions, and full outfit, matching the reference portrait exactly: '
+        : normalizedRefs.length > 0
+          ? `IMPORTANT: Closely match the physical features, face, body build, clothing, hair, and style of the reference image(s) above. Generate the new scene image: `
+          : 'Generate an image: ';
+      contentParts.push({ text: `${modePrefix}${prompt}` });
 
-      const isSquare = Math.abs(width - height) < 64;
-      const aspectRatio = isSquare ? '1:1' : (width > height ? '16:9' : '9:16');
-      const imageSize = (width <= 768 && height <= 768) ? '1K' : '2K';
-
-      console.log(`[AI:image] Gemini: model=${geminiModel}, aspect=${aspectRatio}, size=${imageSize}, refs=${refImagesIncluded}`);
+      const effAspect = aspectRatio || (
+        mode === 'stylesheet' ? '16:9'
+          : mode === 'portrait' ? '3:4'
+            : Math.abs(width - height) < 64 ? '1:1'
+              : width > height ? '16:9' : '9:16'
+      );
+      const imageSize = (width <= 768 && height <= 768 && mode !== 'stylesheet') ? '1K' : '2K';
 
       const geminiRes = await fetch(geminiUrl, {
         method: 'POST',
@@ -215,76 +429,52 @@ router.post('/generate-image', async (req, res) => {
           contents: [{ parts: contentParts }],
           generationConfig: {
             responseModalities: ['TEXT', 'IMAGE'],
-            imageConfig: { aspectRatio, imageSize },
+            imageConfig: { aspectRatio: effAspect, imageSize },
           },
         }),
       });
 
       if (!geminiRes.ok) {
         const errText = await geminiRes.text();
-        return res.status(502).json({ error: `Gemini API error: ${errText}` });
+        return res.status(502).json({ error: `Gemini API error: ${errText.slice(0, 300)}` });
       }
 
       const geminiData = await geminiRes.json();
       const parts = geminiData.candidates?.[0]?.content?.parts || [];
-      const imagePart = parts.find(p => p.inlineData?.mimeType?.startsWith('image/'));
-
+      const imagePart = parts.find((p) => p.inlineData?.mimeType?.startsWith('image/'));
       if (!imagePart?.inlineData) {
         return res.status(502).json({ error: 'No image returned from Gemini' });
       }
-
       dataUrl = `data:${imagePart.inlineData.mimeType};base64,${imagePart.inlineData.data}`;
 
     } else if (provider === 'openai-compatible' || provider === 'hyprlab') {
-      // ─── OpenAI-Compatible Flow (incl. HyprLab) ─────────────────
+      if (!apiKey) return res.status(503).json({ error: 'Image API key not configured.' });
       const apiUrl = `${endpoint.replace(/\/+$/, '')}/images/generations`;
-      const isFluxModel = model.includes('flux');
-      const isNanoBananaModel = model.includes('nano-banana') || model.includes('imagen');
-
-      let imgBody;
-      if (isFluxModel || isNanoBananaModel) {
-        // FLUX and Nano Banana models use aspect_ratio + resolution format
-        const isSquare = Math.abs(width - height) < 64;
-        const aspectRatio = isSquare ? '1:1' : (width > height ? '16:9' : '9:16');
-        const resolution = (width >= 2048 || height >= 2048) ? '4 MP'
-          : (width >= 1024 || height >= 1024) ? '2 MP' : '1 MP';
-
-        imgBody = {
-          model, prompt, aspect_ratio: aspectRatio, resolution,
-          response_format: 'b64_json', output_format: 'png',
-        };
-
-        // HyprLab FLUX uses `input_images` array for reference images
-        const validRefs = referenceImages.filter(r => r && r.startsWith('data:'));
-        if (validRefs.length > 0) {
-          imgBody.input_images = validRefs.slice(0, 3);
-        }
-      } else {
-        // Standard OpenAI-compatible format (DALL-E etc.)
-        imgBody = {
-          model, prompt, size: `${width}x${height}`, n: 1, response_format: 'b64_json',
-        };
-      }
-
-      console.log(`[AI:image] OpenAI-compat: model=${model}, endpoint=${endpoint}`);
+      const isSquare = Math.abs(width - height) < 64;
+      const effAspect = aspectRatio || (isSquare ? '1:1' : (width > height ? '16:9' : '9:16'));
+      const imgBody = (model.includes('flux') || model.includes('nano-banana') || model.includes('imagen'))
+        ? {
+            model,
+            prompt,
+            aspect_ratio: effAspect,
+            resolution: (width >= 1024 || height >= 1024) ? '2 MP' : '1 MP',
+            response_format: 'b64_json',
+            output_format: 'png',
+            ...(normalizedRefs.length > 0 ? { input_images: normalizedRefs.slice(0, 3).map((r) => r.dataUrl) } : {}),
+          }
+        : { model, prompt, size: `${width}x${height}`, n: 1, response_format: 'b64_json' };
 
       const genRes = await fetch(apiUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-        },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
         body: JSON.stringify(imgBody),
       });
-
       if (!genRes.ok) {
         const errText = await genRes.text();
-        return res.status(502).json({ error: `Image API error: ${errText}` });
+        return res.status(502).json({ error: `Image API error: ${errText.slice(0, 300)}` });
       }
-
       const genData = await genRes.json();
       const item = genData.data?.[0];
-
       if (item?.b64_json) {
         dataUrl = `data:image/png;base64,${item.b64_json}`;
       } else if (item?.url) {
@@ -295,94 +485,13 @@ router.post('/generate-image', async (req, res) => {
       } else {
         return res.status(502).json({ error: 'No image data in response' });
       }
-
     } else {
-      // ─── BFL Flow (async polling) ────────────────────────────────
-      const submitUrl = `${endpoint.replace(/\/+$/, '')}/${model}`;
-      const isUltra = model.includes('ultra');
-
-      let bflBody;
-      if (isUltra) {
-        const bflIsSquare = Math.abs(width - height) < 64;
-        bflBody = {
-          prompt,
-          aspect_ratio: bflIsSquare ? '1:1' : (width > height ? '16:9' : '9:16'),
-        };
-      } else {
-        const w = Math.round(width / 32) * 32;
-        const h = Math.round(height / 32) * 32;
-        bflBody = { prompt, width: w, height: h };
-      }
-
-      // Add reference images to BFL request.
-      const validRefs = referenceImages.filter(r => r && r.startsWith('data:'));
-      if (validRefs.length > 0) {
-        const isFlux2 = model.startsWith('flux-2');
-        if (isFlux2) {
-          const maxRefs = Math.min(validRefs.length, 8);
-          for (let i = 0; i < maxRefs; i++) {
-            const key = i === 0 ? 'input_image' : `input_image_${i + 1}`;
-            bflBody[key] = validRefs[i];
-          }
-        } else {
-          bflBody['image_prompt'] = validRefs[0];
-        }
-      }
-
-      console.log(`[AI:image] BFL: model=${model}`);
-
-      const submitRes = await fetch(submitUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Key': apiKey,
-        },
-        body: JSON.stringify(bflBody),
-      });
-
-      if (!submitRes.ok) {
-        const errText = await submitRes.text();
-        return res.status(502).json({ error: `BFL API error: ${errText}` });
-      }
-
-      const { polling_url } = await submitRes.json();
-
-      // Poll until ready (max ~120 seconds).
-      const maxPolls = 60;
-      let pollCount = 0;
-      let imageUrl = null;
-
-      while (pollCount < maxPolls) {
-        await new Promise(resolve => setTimeout(resolve, 2000));
-        pollCount++;
-
-        const pollRes = await fetch(polling_url);
-        const pollData = await pollRes.json();
-
-        if (pollData.status === 'Ready') {
-          imageUrl = pollData.result?.sample || null;
-          break;
-        } else if (pollData.status === 'Error' || pollData.status === 'Request Moderated') {
-          return res.status(502).json({ error: `Image generation failed: ${pollData.status}` });
-        }
-      }
-
-      if (!imageUrl) {
-        return res.status(504).json({ error: 'Image generation timed out' });
-      }
-
-      const imgRes = await fetch(imageUrl);
-      const imgBuffer = Buffer.from(await imgRes.arrayBuffer());
-      const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
-      dataUrl = `data:${contentType};base64,${imgBuffer.toString('base64')}`;
+      return res.status(400).json({ error: `Unsupported image provider: ${provider}` });
     }
 
-    // --- Log usage after successful generation ---
     await logUsage(userId, 'image', provider, model, { imageCount: 1 });
-
-    console.log(`[AI:image] Done. Provider=${provider}, Model=${model}, Prompt="${prompt.slice(0, 60)}..."`);
-    res.json({ dataUrl });
-
+    console.log(`[AI:image] Done. Provider=${provider}, Model=${model}, Mode=${mode}, Refs=${normalizedRefs.length}, PrevScene=${!!prevSceneDataUrl}`);
+    res.json({ dataUrl, imageUrl: dataUrl, provider, model });
   } catch (err) {
     console.error('[AI:image] Error:', err);
     res.status(500).json({ error: err.message || 'Image generation failed' });
@@ -390,26 +499,15 @@ router.post('/generate-image', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// POST /generate-tts — Text-to-Speech
+// POST /generate-tts — Chunked Multi-Voice Text-to-Speech
+//   Default: OpenRouter `google/gemini-3.8-flash-lite-tts` (WAV)
+//   Fallback: Direct Google Gemini API
 // ---------------------------------------------------------------------------
 
-/**
- * Generates TTS audio using the admin-configured TTS provider (Gemini).
- *
- * Handles the raw PCM (audio/L16) → WAV conversion that Gemini returns,
- * wrapping the raw PCM data in a WAV header so browsers can play it.
- *
- * Request body:
- *   { text: string, voice?: string, instruction?: string }
- *
- * Response:
- *   { dataUrl: string } — base64 data URL of the generated audio (WAV)
- */
 router.post('/generate-tts', async (req, res) => {
   try {
     const userId = req.userId;
 
-    // --- Quota check ---
     const quota = await checkQuota(userId, 'tts');
     if (!quota.allowed) {
       return res.status(429).json({
@@ -422,118 +520,134 @@ router.post('/generate-tts', async (req, res) => {
     }
 
     const db = await getDb();
-
-    // Read TTS config from admin_config.
-    const config = getConfigMultiple(db, [
-      'tts_api_key', 'tts_model', 'tts_voice',
-    ]);
-
-    const apiKey = config.tts_api_key;
-    const ttsModel = config.tts_model || 'gemini-2.5-flash-preview-tts';
-    const defaultVoice = config.tts_voice || 'Zephyr';
-
-    if (!apiKey) {
-      return res.status(503).json({
-        error: 'TTS not configured. Admin needs to set a TTS API key in the admin panel.',
-      });
-    }
+    const rt = resolveRuntimeConfig(db);
 
     const {
       text,
-      voice = defaultVoice,
-      instruction = 'Read aloud in a very natural fluid audiobook narrator style, very genuine:',
-    } = req.body;
+      voice,
+      instruction = 'Read aloud in a very natural, expressive audiobook style:',
+      modelOverride = null,
+    } = req.body || {};
 
-    if (!text || text.trim().length === 0) {
+    if (!text || String(text).trim().length === 0) {
       return res.status(400).json({ error: 'No text provided for TTS' });
     }
 
-    // Call Gemini TTS.
-    const ttsUrl = `https://generativelanguage.googleapis.com/v1beta/models/${ttsModel}:generateContent?key=${apiKey}`;
+    const cleanText = String(text).trim();
+    const chosenVoice = normalizeVoiceName(voice, rt.ttsVoice || 'Zephyr');
+    const ttsProvider = rt.ttsProvider;
+    const ttsModel = modelOverride || rt.ttsModel;
 
-    const ttsRes = await fetch(ttsUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{
-          role: 'user',
-          parts: [{ text: `${instruction}\n${text}` }],
-        }],
-        generationConfig: {
-          responseModalities: ['audio'],
-          temperature: 1,
-          speech_config: {
-            voice_config: {
-              prebuilt_voice_config: { voice_name: voice },
-            },
-          },
-        },
-      }),
-    });
-
-    if (!ttsRes.ok) {
-      const errText = await ttsRes.text();
-      return res.status(502).json({ error: `Gemini TTS error: ${errText}` });
-    }
-
-    const ttsData = await ttsRes.json();
-    const parts = ttsData.candidates?.[0]?.content?.parts || [];
-    const audioPart = parts.find(p => p.inlineData?.mimeType?.startsWith('audio/'));
-
-    if (!audioPart?.inlineData) {
-      return res.status(502).json({ error: 'No audio returned from Gemini TTS' });
-    }
-
-    // Convert raw PCM to WAV if needed.
-    const rawMime = audioPart.inlineData.mimeType || '';
-    const rawB64 = audioPart.inlineData.data;
     let finalDataUrl;
     let audioSeconds = 0;
 
-    if (rawMime.includes('L16') || rawMime.includes('pcm')) {
-      const rateMatch = rawMime.match(/rate=(\d+)/);
-      const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
-      const pcmBuf = Buffer.from(rawB64, 'base64');
-      const numChannels = 1;
-      const bitsPerSample = 16;
-      const blockAlign = numChannels * (bitsPerSample / 8);
-      const byteRate = sampleRate * blockAlign;
-      const dataSize = pcmBuf.length;
+    if (ttsProvider === 'openrouter') {
+      const key = rt.openrouterKey || rt.ttsApiKey;
+      if (!key) {
+        return res.status(503).json({ error: 'OpenRouter API key not configured for TTS.' });
+      }
 
-      // Calculate audio duration for usage tracking.
-      audioSeconds = dataSize / byteRate;
+      const orModel = ttsModel.includes('/') ? ttsModel : 'google/gemini-3.8-flash-lite-tts';
+      const orRes = await fetch('https://openrouter.ai/api/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${key}`,
+          'HTTP-Referer': 'https://dream-e.local',
+          'X-Title': 'Dream-E',
+        },
+        body: JSON.stringify({
+          model: orModel,
+          input: cleanText,
+          voice: chosenVoice,
+          response_format: 'wav',
+        }),
+      });
 
-      // Build 44-byte WAV header.
-      const header = Buffer.alloc(44);
-      header.write('RIFF', 0);
-      header.writeUInt32LE(36 + dataSize, 4);
-      header.write('WAVE', 8);
-      header.write('fmt ', 12);
-      header.writeUInt32LE(16, 16);
-      header.writeUInt16LE(1, 20);
-      header.writeUInt16LE(numChannels, 22);
-      header.writeUInt32LE(sampleRate, 24);
-      header.writeUInt32LE(byteRate, 28);
-      header.writeUInt16LE(blockAlign, 32);
-      header.writeUInt16LE(bitsPerSample, 34);
-      header.write('data', 36);
-      header.writeUInt32LE(dataSize, 40);
+      if (!orRes.ok) {
+        const errText = await orRes.text();
+        return res.status(502).json({ error: `OpenRouter TTS error (${orRes.status}): ${errText.slice(0, 300)}` });
+      }
 
-      const wavBuf = Buffer.concat([header, pcmBuf]);
-      finalDataUrl = `data:audio/wav;base64,${wavBuf.toString('base64')}`;
+      const buf = Buffer.from(await orRes.arrayBuffer());
+      if (buf.length < 44) {
+        return res.status(502).json({ error: 'OpenRouter TTS returned empty audio' });
+      }
+
+      // Check if response already has RIFF/WAVE header, otherwise wrap as 24kHz 16-bit PCM WAV
+      const isWav = buf.slice(0, 4).toString('ascii') === 'RIFF';
+      const wavBuf = isWav ? buf : pcmToWav(buf, 24000, 1, 16);
+      audioSeconds = Math.max(0.5, (wavBuf.length - 44) / (24000 * 2));
+      try {
+        const mp3Buf = await wavToMp324k(wavBuf);
+        finalDataUrl = `data:audio/mpeg;base64,${mp3Buf.toString('base64')}`;
+      } catch (mp3Err) {
+        console.warn('[AI:tts] MP3 encode fallback to WAV:', mp3Err.message);
+        finalDataUrl = `data:audio/wav;base64,${wavBuf.toString('base64')}`;
+      }
+
     } else {
-      finalDataUrl = `data:${rawMime};base64,${rawB64}`;
-      // Estimate duration for non-PCM formats (rough: assume ~16KB/s for compressed audio).
-      const rawSize = Buffer.from(rawB64, 'base64').length;
-      audioSeconds = rawSize / 16000;
+      // Direct Google Gemini TTS
+      const key = rt.geminiKey || rt.ttsApiKey;
+      if (!key) {
+        return res.status(503).json({ error: 'Gemini API key not configured for TTS.' });
+      }
+
+      const gemModel = ttsModel.replace(/^google\//, '') || 'gemini-2.5-flash-preview-tts';
+      const ttsUrl = `https://generativelanguage.googleapis.com/v1beta/models/${gemModel}:generateContent?key=${key}`;
+
+      const ttsRes = await fetch(ttsUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: `${instruction}\n${cleanText}` }] }],
+          generationConfig: {
+            responseModalities: ['audio'],
+            temperature: 1,
+            speech_config: {
+              voice_config: {
+                prebuilt_voice_config: { voice_name: chosenVoice },
+              },
+            },
+          },
+        }),
+      });
+
+      if (!ttsRes.ok) {
+        const errText = await ttsRes.text();
+        return res.status(502).json({ error: `Gemini TTS error: ${errText.slice(0, 300)}` });
+      }
+
+      const ttsData = await ttsRes.json();
+      const parts = ttsData.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p) => p.inlineData?.mimeType?.startsWith('audio/'));
+      if (!audioPart?.inlineData) {
+        return res.status(502).json({ error: 'No audio returned from Gemini TTS' });
+      }
+
+      const rawMime = audioPart.inlineData.mimeType || '';
+      const rawB64 = audioPart.inlineData.data;
+      if (rawMime.includes('L16') || rawMime.includes('pcm')) {
+        const rateMatch = rawMime.match(/rate=(\d+)/);
+        const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+        const pcmBuf = Buffer.from(rawB64, 'base64');
+        const wavBuf = pcmToWav(pcmBuf, sampleRate, 1, 16);
+        audioSeconds = pcmBuf.length / (sampleRate * 2);
+        try {
+          const mp3Buf = await wavToMp324k(wavBuf);
+          finalDataUrl = `data:audio/mpeg;base64,${mp3Buf.toString('base64')}`;
+        } catch {
+          finalDataUrl = `data:audio/wav;base64,${wavBuf.toString('base64')}`;
+        }
+      } else {
+        finalDataUrl = `data:${rawMime};base64,${rawB64}`;
+        audioSeconds = Buffer.from(rawB64, 'base64').length / 16000;
+      }
     }
 
-    // --- Log usage ---
-    await logUsage(userId, 'tts', 'gemini', ttsModel, { audioSeconds });
-
-    console.log(`[AI:tts] Done. Model=${ttsModel}, Voice=${voice}, Duration=${audioSeconds.toFixed(1)}s`);
-    res.json({ dataUrl: finalDataUrl });
-
+    await logUsage(userId, 'tts', ttsProvider, ttsModel, { audioSeconds });
+    console.log(`[AI:tts] Done. Provider=${ttsProvider}, Model=${ttsModel}, Voice=${chosenVoice}, Duration=${audioSeconds.toFixed(1)}s`);
+    res.json({ dataUrl: finalDataUrl, provider: ttsProvider, model: ttsModel, voice: chosenVoice });
   } catch (err) {
     console.error('[AI:tts] Error:', err);
     res.status(500).json({ error: err.message || 'TTS generation failed' });
@@ -541,285 +655,9 @@ router.post('/generate-tts', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// POST /chat — LLM Chat with SSE Streaming
-// ---------------------------------------------------------------------------
-
-/**
- * Handles LLM chat requests with Server-Sent Events (SSE) streaming.
- *
- * Chat histories are stored per-user in server memory (chatHistories map).
- * The first message in a conversation can include a systemPrompt which is
- * stored as the first message in the history.
- *
- * SSE event format:
- *   data: { type: "text", text: "..." }     — streamed content chunk
- *   data: { type: "done" }                  — stream complete
- *   data: { type: "error", error: "..." }   — error occurred
- *
- * Request body:
- *   { message: string, systemPrompt?: string }
- *
- * Note: provider, model, and API key are read from admin_config, not the request body.
- */
-router.post('/chat', async (req, res) => {
-  try {
-    const userId = req.userId;
-
-    // --- Quota check ---
-    const quota = await checkQuota(userId, 'llm');
-    if (!quota.allowed) {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.write(`data: ${JSON.stringify({ type: 'error', error: quota.reason })}\n\n`);
-      res.end();
-      return;
-    }
-
-    const db = await getDb();
-
-    // Read LLM config from admin_config.
-    const config = getConfigMultiple(db, [
-      'llm_provider', 'llm_model', 'llm_api_key', 'llm_endpoint',
-    ]);
-
-    const provider = config.llm_provider || 'gemini';
-    const model = config.llm_model || 'gemini-2.5-flash';
-    const apiKey = config.llm_api_key;
-    const endpoint = config.llm_endpoint || 'https://api.openai.com/v1';
-
-    // SSE headers.
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-
-    if (!apiKey) {
-      res.write(`data: ${JSON.stringify({ type: 'error', error: 'LLM not configured. Admin needs to set an API key in the admin panel.' })}\n\n`);
-      res.end();
-      return;
-    }
-
-    const { message, systemPrompt } = req.body;
-
-    if (!message) {
-      res.write(`data: ${JSON.stringify({ type: 'error', error: 'Message is required.' })}\n\n`);
-      res.end();
-      return;
-    }
-
-    // Get or create per-user chat history.
-    if (!chatHistories.has(userId)) {
-      chatHistories.set(userId, []);
-    }
-    const chatHistory = chatHistories.get(userId);
-
-    // Add system prompt on first message of conversation.
-    if (chatHistory.length === 0 && systemPrompt) {
-      chatHistory.push({ role: 'system', content: systemPrompt });
-    }
-
-    chatHistory.push({ role: 'user', content: message });
-
-    let aborted = false;
-    const abortController = new AbortController();
-    res.on('close', () => {
-      aborted = true;
-      abortController.abort();
-    });
-
-    let assistantResponse = '';
-    let tokensEstimate = 0;
-
-    if (provider === 'gemini' || provider === 'hyprlab') {
-      // ─── Gemini-Compatible Streaming (Google Gemini + HyprLab) ──
-      // HyprLab's v1beta endpoint uses the same Gemini API format.
-      const geminiBase = (endpoint || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
-      const geminiUrl = `${geminiBase}/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
-
-      const contents = chatHistory.filter(msg => msg.role !== 'system').map(msg => ({
-        role: msg.role === 'user' ? 'user' : 'model',
-        parts: [{ text: msg.content }],
-      }));
-
-      const geminiBody = {
-        system_instruction: {
-          parts: [{ text: chatHistory.find(msg => msg.role === 'system')?.content || '' }],
-        },
-        contents,
-        generationConfig: { temperature: 0.7, maxOutputTokens: 65536 },
-      };
-
-      const geminiRes = await fetch(geminiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(geminiBody),
-        signal: abortController.signal,
-      });
-
-      if (!geminiRes.ok) {
-        const errText = await geminiRes.text().catch(() => 'Unknown error');
-        let errMsg = `Gemini API error ${geminiRes.status}`;
-        try {
-          const errJson = JSON.parse(errText);
-          errMsg = errJson.error?.message || errMsg;
-        } catch { errMsg += ': ' + errText.slice(0, 200); }
-        res.write(`data: ${JSON.stringify({ type: 'error', error: errMsg })}\n\n`);
-        res.end();
-        return;
-      }
-
-      const reader = geminiRes.body;
-      let buf = '';
-
-      for await (const chunk of reader) {
-        if (aborted) break;
-        buf += (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
-
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const jsonStr = line.slice(6).trim();
-          if (!jsonStr) continue;
-          try {
-            const parsed = JSON.parse(jsonStr);
-            const text = parsed?.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (text && !aborted) {
-              assistantResponse += text;
-              res.write(`data: ${JSON.stringify({ type: 'text', text })}\n\n`);
-            }
-          } catch { /* skip malformed chunks */ }
-        }
-      }
-
-    } else {
-      // ─── OpenAI-Compatible Streaming ───────────────────────────
-      const baseUrl = (endpoint || 'https://api.openai.com/v1').replace(/\/+$/, '');
-      const chatUrl = `${baseUrl}/chat/completions`;
-
-      const oaiRes = await fetch(chatUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          stream: true,
-          temperature: 0.7,
-          max_tokens: 16384,
-          messages: chatHistory,
-        }),
-        signal: abortController.signal,
-      });
-
-      if (!oaiRes.ok) {
-        const errText = await oaiRes.text().catch(() => 'Unknown error');
-        let errMsg = `API error ${oaiRes.status}`;
-        try {
-          const errJson = JSON.parse(errText);
-          errMsg = errJson.error?.message || errMsg;
-        } catch { errMsg += ': ' + errText.slice(0, 200); }
-        res.write(`data: ${JSON.stringify({ type: 'error', error: errMsg })}\n\n`);
-        res.end();
-        return;
-      }
-
-      const reader = oaiRes.body;
-      let buf = '';
-
-      for await (const chunk of reader) {
-        if (aborted) break;
-        buf += (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
-
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const jsonStr = line.slice(6).trim();
-          if (jsonStr === '[DONE]') continue;
-          if (!jsonStr) continue;
-          try {
-            const parsed = JSON.parse(jsonStr);
-            const text = parsed.choices?.[0]?.delta?.content;
-            if (text && !aborted) {
-              assistantResponse += text;
-              res.write(`data: ${JSON.stringify({ type: 'text', text })}\n\n`);
-            }
-          } catch { /* skip malformed chunks */ }
-        }
-      }
-    }
-
-    if (!aborted) {
-      chatHistory.push({ role: 'assistant', content: assistantResponse });
-
-      // Estimate tokens for usage tracking (rough: ~4 chars per token).
-      // This is approximate — exact token counts require a tokenizer.
-      const inputChars = chatHistory.reduce((sum, m) => sum + m.content.length, 0);
-      const tokensIn = Math.ceil(inputChars / 4);
-      const tokensOut = Math.ceil(assistantResponse.length / 4);
-      tokensEstimate = tokensIn + tokensOut;
-
-      await logUsage(userId, 'llm', provider, model, { tokensIn, tokensOut });
-
-      if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-        res.end();
-      }
-    }
-
-  } catch (err) {
-    if (!res.writableEnded) {
-      const msg = err.message || 'Unknown error';
-      if (msg.includes('abort') || msg.includes('AbortError')) {
-        if (!res.writableEnded) res.end();
-        return;
-      }
-      res.write(`data: ${JSON.stringify({ type: 'error', error: msg })}\n\n`);
-      res.end();
-    }
-  }
-});
-
-// ---------------------------------------------------------------------------
-// POST /chat-reset — Reset Per-User Chat History
-// ---------------------------------------------------------------------------
-
-/**
- * Clears the chat history for the authenticated user.
- *
- * Unlike the old global chatHistory, this only resets the calling user's
- * history — other users' conversations are unaffected.
- */
-router.post('/chat-reset', (req, res) => {
-  const userId = req.userId;
-  chatHistories.delete(userId);
-  console.log(`[AI:chat] Reset chat history for user ${userId.slice(0, 8)}..`);
-  res.json({ ok: true });
-});
-
-// ---------------------------------------------------------------------------
 // POST /open-world — Open World Scene Generation (SSE Streaming)
 // ---------------------------------------------------------------------------
 
-/**
- * Stateless SSE streaming endpoint for Open World mode scene generation.
- *
- * Unlike /chat, this has NO server-side history — the full context is sent
- * in each request (system prompt + user message). Uses the admin-configured
- * LLM provider/model/key.
- *
- * Request body:
- *   { systemPrompt: string, userMessage: string,
- *     entityRefImages?: [{entityId, entityName, base64}],
- *     userUploadedImages?: [{base64, label}] }
- *
- * SSE events: same format as /chat (text, done, error)
- */
 router.post('/open-world', async (req, res) => {
   try {
     const userId = req.userId;
@@ -835,27 +673,24 @@ router.post('/open-world', async (req, res) => {
     }
 
     const db = await getDb();
-    const config = getConfigMultiple(db, [
-      'llm_provider', 'llm_model', 'llm_api_key', 'llm_endpoint',
-    ]);
+    const rt = resolveRuntimeConfig(db);
 
-    const provider = config.llm_provider || 'hyprlab';
-    const model = config.llm_model || 'gemini-3-flash';
-    const apiKey = config.llm_api_key;
-    const endpoint = config.llm_endpoint || 'https://api.hyprlab.io/v1beta';
+    const {
+      systemPrompt,
+      userMessage,
+      entityRefImages,
+      userUploadedImages,
+      providerOverride,
+      modelOverride,
+    } = req.body || {};
+
+    const provider = providerOverride || rt.llmProvider;
+    const model = modelOverride || rt.llmModel;
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
-
-    if (!apiKey) {
-      res.write(`data: ${JSON.stringify({ type: 'error', error: 'LLM not configured. Admin needs to set an API key.' })}\n\n`);
-      res.end();
-      return;
-    }
-
-    const { systemPrompt, userMessage, entityRefImages, userUploadedImages } = req.body;
 
     if (!userMessage) {
       res.write(`data: ${JSON.stringify({ type: 'error', error: 'userMessage is required.' })}\n\n`);
@@ -865,59 +700,86 @@ router.post('/open-world', async (req, res) => {
 
     let aborted = false;
     const abortController = new AbortController();
-    res.on('close', () => { aborted = true; abortController.abort(); });
+    res.on('close', () => {
+      aborted = true;
+      abortController.abort();
+    });
 
     let fullResponse = '';
+    let tokensIn = Math.ceil(((systemPrompt || '').length + userMessage.length) / 4);
+    let tokensOut = 0;
 
-    if (provider === 'gemini' || provider === 'hyprlab') {
-      // ─── Gemini-Compatible Streaming ───────────────────────────
-      const geminiBase = (endpoint || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+    if (provider === 'antigravity') {
+      // Keep-alive heartbeat while agy thinks (prevents proxy/tunnel idle timeout)
+      const heartbeat = setInterval(() => {
+        if (!aborted && !res.writableEnded) res.write(': ping\n\n');
+      }, 8000);
+      try {
+        const messages = [];
+        if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+        messages.push({ role: 'user', content: userMessage });
+
+        const result = await agyChat(messages, {
+          model: model || 'gemini-helium-medium',
+          requireJson: true,
+          attachedImages: userUploadedImages || [],
+          signal: abortController.signal,
+        });
+        fullResponse = result.content;
+        tokensIn = result.usage.tokensIn;
+        tokensOut = result.usage.tokensOut;
+        if (!aborted && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: 'text', text: fullResponse })}\n\n`);
+        }
+      } finally {
+        clearInterval(heartbeat);
+      }
+
+    } else if (provider === 'gemini' || provider === 'hyprlab') {
+      const apiKey = provider === 'gemini' ? (rt.geminiKey || rt.llmApiKey) : rt.llmApiKey;
+      if (!apiKey) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: `No API key configured for ${provider}.` })}\n\n`);
+        res.end();
+        return;
+      }
+      const geminiBase = (rt.llmEndpoint || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
       const geminiUrl = `${geminiBase}/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
-      // Build multimodal user content parts
       const userParts = [];
-
-      // Add entity reference images if provided
-      if (entityRefImages && Array.isArray(entityRefImages)) {
+      if (Array.isArray(entityRefImages)) {
         for (const ref of entityRefImages) {
           if (!ref.base64 || !ref.base64.startsWith('data:')) continue;
-          const match = ref.base64.match(/^data:([^;]+);base64,(.+)$/);
-          if (match) {
-            userParts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+          const m = ref.base64.match(/^data:([^;]+);base64,(.+)$/);
+          if (m) {
+            userParts.push({ inlineData: { mimeType: m[1], data: m[2] } });
             userParts.push({ text: `[Reference image: ${ref.entityName}]` });
           }
         }
       }
-
-      // Add user-uploaded images
-      if (userUploadedImages && Array.isArray(userUploadedImages)) {
+      if (Array.isArray(userUploadedImages)) {
         for (const img of userUploadedImages) {
           if (!img.base64 || !img.base64.startsWith('data:')) continue;
-          const match = img.base64.match(/^data:([^;]+);base64,(.+)$/);
-          if (match) {
-            userParts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+          const m = img.base64.match(/^data:([^;]+);base64,(.+)$/);
+          if (m) {
+            userParts.push({ inlineData: { mimeType: m[1], data: m[2] } });
             if (img.label) userParts.push({ text: `[Uploaded: ${img.label}]` });
           }
         }
       }
-
-      // Add the main user message text
       userParts.push({ text: userMessage });
-
-      const geminiBody = {
-        system_instruction: systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
-        contents: [{ role: 'user', parts: userParts }],
-        generationConfig: {
-          temperature: 0.85,
-          maxOutputTokens: 65536,
-          responseMimeType: 'application/json',
-        },
-      };
 
       const geminiRes = await fetch(geminiUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(geminiBody),
+        body: JSON.stringify({
+          system_instruction: systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
+          contents: [{ role: 'user', parts: userParts }],
+          generationConfig: {
+            temperature: 0.85,
+            maxOutputTokens: 65536,
+            responseMimeType: 'application/json',
+          },
+        }),
         signal: abortController.signal,
       });
 
@@ -928,15 +790,12 @@ router.post('/open-world', async (req, res) => {
         return;
       }
 
-      // Stream SSE from Gemini → client
-      const reader = geminiRes.body;
       let buf = '';
-      for await (const chunk of reader) {
+      for await (const chunk of geminiRes.body) {
         if (aborted) break;
-        buf += (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
+        buf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
         const lines = buf.split('\n');
         buf = lines.pop() || '';
-
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
           const jsonStr = line.slice(6).trim();
@@ -948,24 +807,58 @@ router.post('/open-world', async (req, res) => {
               fullResponse += text;
               res.write(`data: ${JSON.stringify({ type: 'text', text })}\n\n`);
             }
-          } catch { /* skip malformed chunks */ }
+          } catch {}
         }
       }
+      tokensOut = Math.ceil(fullResponse.length / 4);
 
     } else {
-      // ─── OpenAI-Compatible Streaming ───────────────────────────
-      const baseUrl = (endpoint || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      // OpenRouter or OpenAI-compatible SSE
+      const isOR = provider === 'openrouter';
+      const apiKey = isOR ? (rt.openrouterKey || rt.llmApiKey) : rt.llmApiKey;
+      if (!apiKey) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: `No API key configured for ${provider}.` })}\n\n`);
+        res.end();
+        return;
+      }
+      const baseUrl = (isOR ? 'https://openrouter.ai/api/v1' : (rt.llmEndpoint || 'https://api.openai.com/v1')).replace(/\/+$/, '');
       const chatUrl = `${baseUrl}/chat/completions`;
 
       const messages = [];
       if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      messages.push({ role: 'user', content: userMessage });
+
+      // Include user-uploaded images as multimodal parts if present
+      if (Array.isArray(userUploadedImages) && userUploadedImages.length > 0) {
+        const parts = [];
+        for (const img of userUploadedImages) {
+          if (img.base64 && img.base64.startsWith('data:image/')) {
+            parts.push({ type: 'image_url', image_url: { url: img.base64 } });
+            if (img.label) parts.push({ type: 'text', text: `[Uploaded: ${img.label}]` });
+          }
+        }
+        parts.push({ type: 'text', text: userMessage });
+        messages.push({ role: 'user', content: parts });
+      } else {
+        messages.push({ role: 'user', content: userMessage });
+      }
+
+      const headers = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      };
+      if (isOR) {
+        headers['HTTP-Referer'] = 'https://dream-e.local';
+        headers['X-Title'] = 'Dream-E';
+      }
 
       const oaiRes = await fetch(chatUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+        headers,
         body: JSON.stringify({
-          model, stream: true, temperature: 0.85, max_tokens: 65536,
+          model,
+          stream: true,
+          temperature: 0.85,
+          max_tokens: 32768,
           messages,
           response_format: { type: 'json_object' },
         }),
@@ -979,14 +872,12 @@ router.post('/open-world', async (req, res) => {
         return;
       }
 
-      const reader = oaiRes.body;
       let buf = '';
-      for await (const chunk of reader) {
+      for await (const chunk of oaiRes.body) {
         if (aborted) break;
-        buf += (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
+        buf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
         const lines = buf.split('\n');
         buf = lines.pop() || '';
-
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
           const jsonStr = line.slice(6).trim();
@@ -998,17 +889,14 @@ router.post('/open-world', async (req, res) => {
               fullResponse += text;
               res.write(`data: ${JSON.stringify({ type: 'text', text })}\n\n`);
             }
-          } catch { /* skip malformed chunks */ }
+          } catch {}
         }
       }
+      tokensOut = Math.ceil(fullResponse.length / 4);
     }
 
     if (!aborted) {
-      // Estimate tokens for usage logging
-      const tokensIn = Math.ceil(((systemPrompt || '').length + userMessage.length) / 4);
-      const tokensOut = Math.ceil(fullResponse.length / 4);
       await logUsage(userId, 'llm', provider, model, { tokensIn, tokensOut });
-
       if (!res.writableEnded) {
         res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
         res.end();
@@ -1017,8 +905,8 @@ router.post('/open-world', async (req, res) => {
   } catch (err) {
     if (!res.writableEnded) {
       const msg = err.message || 'Unknown error';
-      if (msg.includes('abort') || msg.includes('AbortError')) {
-        if (!res.writableEnded) res.end();
+      if (msg.includes('abort') || msg.includes('AbortError') || err.code === 'ABORTED') {
+        res.end();
         return;
       }
       res.write(`data: ${JSON.stringify({ type: 'error', error: msg })}\n\n`);
@@ -1028,88 +916,301 @@ router.post('/open-world', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// POST /transcribe-audio — Speech-to-Text
+// POST /chat & POST /storyteller-chat — Conversational LLM Endpoints
 // ---------------------------------------------------------------------------
 
-/**
- * Transcribes audio using Gemini's multimodal capabilities.
- *
- * Sends the audio data as an inline attachment to Gemini along with a
- * transcription instruction. Gemini processes the audio and returns
- * the transcribed text.
- *
- * Request body:
- *   { audioData: string (base64), mimeType?: string }
- *
- * Response:
- *   { transcript: string, noSpeech?: boolean }
- */
+async function handleChatStream(req, res, historyMap) {
+  try {
+    const userId = req.userId;
+    const quota = await checkQuota(userId, 'llm');
+    if (!quota.allowed) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.write(`data: ${JSON.stringify({ type: 'error', error: quota.reason })}\n\n`);
+      res.end();
+      return;
+    }
+
+    const db = await getDb();
+    const rt = resolveRuntimeConfig(db);
+    const provider = rt.llmProvider;
+    const model = rt.llmModel;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+
+    const { message, systemPrompt, gameContext, history } = req.body || {};
+    if (!message) {
+      res.write(`data: ${JSON.stringify({ type: 'error', error: 'Message is required.' })}\n\n`);
+      res.end();
+      return;
+    }
+
+    if (!historyMap.has(userId)) historyMap.set(userId, []);
+    const chatHistory = historyMap.get(userId);
+    if (chatHistory.length === 0 && systemPrompt) {
+      chatHistory.push({
+        role: 'system',
+        content: gameContext ? `${systemPrompt}\n\n[CURRENT STORY CONTEXT]\n${gameContext}` : systemPrompt,
+      });
+    }
+    if (Array.isArray(history) && chatHistory.length <= 1) {
+      for (const h of history) {
+        if (h?.role && h?.content) chatHistory.push({ role: h.role, content: h.content });
+      }
+    }
+    chatHistory.push({ role: 'user', content: message });
+
+    let aborted = false;
+    const abortController = new AbortController();
+    res.on('close', () => { aborted = true; abortController.abort(); });
+
+    let assistantResponse = '';
+
+    if (provider === 'antigravity') {
+      const result = await agyChat(chatHistory, {
+        model: model || 'gemini-helium-medium',
+        requireJson: false,
+        signal: abortController.signal,
+      });
+      assistantResponse = result.content;
+      if (!aborted && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: 'text', text: assistantResponse })}\n\n`);
+      }
+    } else if (provider === 'gemini' || provider === 'hyprlab') {
+      const apiKey = provider === 'gemini' ? (rt.geminiKey || rt.llmApiKey) : rt.llmApiKey;
+      if (!apiKey) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: 'LLM API key not configured.' })}\n\n`);
+        res.end();
+        return;
+      }
+      const geminiBase = (rt.llmEndpoint || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+      const geminiUrl = `${geminiBase}/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
+      const contents = chatHistory.filter((m) => m.role !== 'system').map((m) => ({
+        role: m.role === 'user' ? 'user' : 'model',
+        parts: [{ text: m.content }],
+      }));
+      const gemRes = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: chatHistory.find((m) => m.role === 'system')?.content || '' }] },
+          contents,
+          generationConfig: { temperature: 0.7, maxOutputTokens: 16384 },
+        }),
+        signal: abortController.signal,
+      });
+      if (!gemRes.ok) {
+        const errText = await gemRes.text().catch(() => 'Unknown error');
+        res.write(`data: ${JSON.stringify({ type: 'error', error: `Gemini error ${gemRes.status}: ${errText.slice(0, 200)}` })}\n\n`);
+        res.end();
+        return;
+      }
+      let buf = '';
+      for await (const chunk of gemRes.body) {
+        if (aborted) break;
+        buf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const jsonStr = line.slice(6).trim();
+          if (!jsonStr) continue;
+          try {
+            const parsed = JSON.parse(jsonStr);
+            const text = parsed?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (text && !aborted) {
+              assistantResponse += text;
+              res.write(`data: ${JSON.stringify({ type: 'text', text })}\n\n`);
+            }
+          } catch {}
+        }
+      }
+    } else {
+      const isOR = provider === 'openrouter';
+      const apiKey = isOR ? (rt.openrouterKey || rt.llmApiKey) : rt.llmApiKey;
+      if (!apiKey) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: 'LLM API key not configured.' })}\n\n`);
+        res.end();
+        return;
+      }
+      const baseUrl = (isOR ? 'https://openrouter.ai/api/v1' : (rt.llmEndpoint || 'https://api.openai.com/v1')).replace(/\/+$/, '');
+      const oaiRes = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`,
+          ...(isOR ? { 'HTTP-Referer': 'https://dream-e.local', 'X-Title': 'Dream-E' } : {}),
+        },
+        body: JSON.stringify({ model, stream: true, temperature: 0.7, max_tokens: 8192, messages: chatHistory }),
+        signal: abortController.signal,
+      });
+      if (!oaiRes.ok) {
+        const errText = await oaiRes.text().catch(() => 'Unknown error');
+        res.write(`data: ${JSON.stringify({ type: 'error', error: `API error ${oaiRes.status}: ${errText.slice(0, 200)}` })}\n\n`);
+        res.end();
+        return;
+      }
+      let buf = '';
+      for await (const chunk of oaiRes.body) {
+        if (aborted) break;
+        buf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString();
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const jsonStr = line.slice(6).trim();
+          if (!jsonStr || jsonStr === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(jsonStr);
+            const text = parsed.choices?.[0]?.delta?.content;
+            if (text && !aborted) {
+              assistantResponse += text;
+              res.write(`data: ${JSON.stringify({ type: 'text', text })}\n\n`);
+            }
+          } catch {}
+        }
+      }
+    }
+
+    if (!aborted) {
+      chatHistory.push({ role: 'assistant', content: assistantResponse });
+      const tokensIn = Math.ceil(chatHistory.reduce((s, m) => s + String(m.content || '').length, 0) / 4);
+      const tokensOut = Math.ceil(assistantResponse.length / 4);
+      await logUsage(userId, 'llm', provider, model, { tokensIn, tokensOut });
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+        res.end();
+      }
+    }
+  } catch (err) {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ type: 'error', error: err.message || 'Chat failed' })}\n\n`);
+      res.end();
+    }
+  }
+}
+
+router.post('/chat', (req, res) => handleChatStream(req, res, chatHistories));
+router.post('/storyteller-chat', (req, res) => handleChatStream(req, res, storytellerHistories));
+
+router.post('/chat-reset', (req, res) => {
+  chatHistories.delete(req.userId);
+  storytellerHistories.delete(req.userId);
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// POST /transcribe-audio — Speech-to-Text (ASR)
+//   Default: OpenRouter `google/gemini-3.1-flash-lite` (with ffmpeg → WAV)
+//   Fallback: Direct Google Gemini API
+// ---------------------------------------------------------------------------
+
 router.post('/transcribe-audio', async (req, res) => {
   try {
     const userId = req.userId;
     const db = await getDb();
+    const rt = resolveRuntimeConfig(db);
 
-    // For ASR, use the LLM API key (Gemini multimodal).
-    const apiKey = getConfig(db, 'llm_api_key');
-    const asrModel = 'gemini-2.5-flash-lite';
-
-    if (!apiKey) {
-      return res.status(503).json({
-        error: 'ASR not configured. Admin needs to set an LLM API key in the admin panel.',
-      });
-    }
-
-    const { audioData, mimeType = 'audio/webm' } = req.body;
-
+    const { audioData, mimeType = 'audio/webm' } = req.body || {};
     if (!audioData) {
       return res.status(400).json({ error: 'No audio data provided' });
     }
 
     const audioBytes = Buffer.from(audioData, 'base64').length;
     if (audioBytes < 100) {
-      return res.status(400).json({ error: 'Audio data too small — recording may have failed' });
+      return res.status(400).json({ error: 'Audio recording too short' });
     }
 
-    console.log(`[AI:asr] Received ${(audioBytes / 1024).toFixed(1)}KB audio, mimeType=${mimeType}`);
+    const asrProvider = rt.asrProvider;
+    const asrModel = rt.asrModel;
+    let transcript = '';
 
-    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${asrModel}:generateContent?key=${apiKey}`;
+    console.log(`[AI:asr] Transcribing ${(audioBytes / 1024).toFixed(1)}KB (${mimeType}) via ${asrProvider}/${asrModel}`);
 
-    const geminiRes = await fetch(geminiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{
-          role: 'user',
-          parts: [
-            { inlineData: { mimeType, data: audioData } },
-            { text: 'Transcribe exactly what is spoken in this audio recording. Output ONLY the transcribed text with no commentary, labels, or formatting. If no speech is audible, output: [no speech detected]' },
-          ],
-        }],
-        generationConfig: { temperature: 0, maxOutputTokens: 2048 },
-      }),
-    });
+    if (asrProvider === 'openrouter') {
+      const key = rt.openrouterKey || rt.asrApiKey;
+      if (!key) {
+        return res.status(503).json({ error: 'OpenRouter API key not configured for ASR.' });
+      }
+      const { base64: wavB64, format } = await transcodeToWavBase64(audioData, mimeType);
+      const orModel = asrModel.includes('/') ? asrModel : 'google/gemini-3.1-flash-lite';
 
-    if (!geminiRes.ok) {
-      const errText = await geminiRes.text();
-      return res.status(502).json({ error: `Gemini ASR error (${geminiRes.status}): ${errText.slice(0, 300)}` });
+      const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${key}`,
+          'HTTP-Referer': 'https://dream-e.local',
+          'X-Title': 'Dream-E',
+        },
+        body: JSON.stringify({
+          model: orModel,
+          temperature: 0,
+          max_tokens: 2048,
+          messages: [{
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'Transcribe exactly what is spoken in this audio recording in its original spoken language. Output ONLY the exact transcribed text with no commentary, labels, or quotes. If no speech is audible, output: [no speech detected]',
+              },
+              {
+                type: 'input_audio',
+                input_audio: { data: wavB64, format },
+              },
+            ],
+          }],
+        }),
+      });
+
+      if (!orRes.ok) {
+        const errText = await orRes.text();
+        return res.status(502).json({ error: `OpenRouter ASR error (${orRes.status}): ${errText.slice(0, 300)}` });
+      }
+      const orData = await orRes.json();
+      transcript = String(orData.choices?.[0]?.message?.content || '').trim();
+
+    } else {
+      const key = rt.geminiKey || rt.asrApiKey;
+      if (!key) {
+        return res.status(503).json({ error: 'Gemini API key not configured for ASR.' });
+      }
+      const gemModel = asrModel.replace(/^google\//, '') || 'gemini-2.5-flash-lite';
+      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${gemModel}:generateContent?key=${key}`;
+
+      const geminiRes = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType, data: audioData } },
+              { text: 'Transcribe exactly what is spoken in this audio recording in its original spoken language. Output ONLY the transcribed text with no commentary, labels, or formatting. If no speech is audible, output: [no speech detected]' },
+            ],
+          }],
+          generationConfig: { temperature: 0, maxOutputTokens: 2048 },
+        }),
+      });
+      if (!geminiRes.ok) {
+        const errText = await geminiRes.text();
+        return res.status(502).json({ error: `Gemini ASR error (${geminiRes.status}): ${errText.slice(0, 300)}` });
+      }
+      const geminiData = await geminiRes.json();
+      transcript = String(geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
     }
 
-    const geminiData = await geminiRes.json();
-    const transcript = geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const cleaned = transcript.trim();
-
-    // Log minimal LLM usage for ASR.
-    await logUsage(userId, 'llm', 'gemini', asrModel, {
-      tokensIn: Math.ceil(audioBytes / 100), // rough estimate
-      tokensOut: Math.ceil(cleaned.length / 4),
+    await logUsage(userId, 'llm', asrProvider, asrModel, {
+      tokensIn: Math.ceil(audioBytes / 100),
+      tokensOut: Math.ceil(transcript.length / 4),
     });
 
-    if (cleaned === '[no speech detected]' || cleaned === '') {
+    if (!transcript || transcript === '[no speech detected]') {
       return res.json({ transcript: '', noSpeech: true });
     }
-
-    res.json({ transcript: cleaned });
-
+    res.json({ transcript });
   } catch (err) {
     console.error('[AI:asr] Error:', err);
     res.status(500).json({ error: err.message || 'Transcription failed' });
@@ -1117,169 +1218,153 @@ router.post('/transcribe-audio', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// GET /config — Public (Non-Secret) Configuration
+// GET /config & POST /config — Read & Update AI Provider Configuration
 // ---------------------------------------------------------------------------
 
-/**
- * Returns the current AI configuration for the frontend to display.
- *
- * IMPORTANT: This NEVER returns API keys or any secret values. It only
- * returns provider names, model names, voice settings, and default styles
- * so the frontend can show what's configured without exposing secrets.
- *
- * Response:
- *   {
- *     imageProvider, imageModel, imageEndpoint,
- *     llmProvider, llmModel, llmEndpoint,
- *     ttsModel, ttsVoice,
- *     defaultImageStyle,
- *     hasImageKey, hasLlmKey, hasTtsKey  // booleans — key configured or not
- *   }
- */
 router.get('/config', async (req, res) => {
   try {
     const db = await getDb();
+    const rt = resolveRuntimeConfig(db);
+    const catalog = rt.hasAgy ? await agyCatalog() : { llm: [], image: [] };
 
-    const keys = [
-      'image_provider', 'image_model', 'image_endpoint',
-      'llm_provider', 'llm_model', 'llm_endpoint',
-      'tts_model', 'tts_voice', 'tts_endpoint',
-      'asr_model', 'asr_endpoint',
-      'default_image_style',
-      'image_api_key', 'llm_api_key', 'tts_api_key', 'asr_api_key',
-    ];
-
-    const config = getConfigMultiple(db, keys);
-
-    // Return non-secret values + boolean flags for whether keys are configured.
-    // Default provider/endpoint is HyprLab (OpenAI-compatible proxy).
     res.json({
-      imageProvider: config.image_provider || 'hyprlab',
-      imageModel: config.image_model || 'flux-2-pro',
-      imageEndpoint: config.image_endpoint || 'https://api.hyprlab.io/v1',
-      llmProvider: config.llm_provider || 'hyprlab',
-      llmModel: config.llm_model || 'gemini-3-flash',
-      llmEndpoint: config.llm_endpoint || 'https://api.hyprlab.io/v1beta',
-      ttsModel: config.tts_model || 'gemini-3.1-flash-tts',
-      ttsVoice: config.tts_voice || 'Zephyr',
-      ttsEndpoint: config.tts_endpoint || 'https://api.hyprlab.io/v1beta',
-      asrModel: config.asr_model || 'whisper-1',
-      asrEndpoint: config.asr_endpoint || 'https://api.hyprlab.io/v1/audio/transcriptions',
-      defaultImageStyle: config.default_image_style || '',
-      // Boolean flags: the frontend can show a green/red indicator
-      // for whether each API key is configured, without revealing the key.
-      hasImageKey: !!config.image_api_key,
-      hasLlmKey: !!config.llm_api_key,
-      hasTtsKey: !!config.tts_api_key,
-      hasAsrKey: !!config.asr_api_key,
+      antigravityAvailable: rt.hasAgy,
+      antigravityModels: catalog.llm,
+      antigravityImageModels: catalog.image,
+      llmProvider: rt.llmProvider,
+      llmModel: rt.llmModel,
+      llmEndpoint: rt.llmEndpoint,
+      imageProvider: rt.imageProvider,
+      imageModel: rt.imageModel,
+      imageEndpoint: rt.imageEndpoint,
+      ttsProvider: rt.ttsProvider,
+      ttsModel: rt.ttsModel,
+      ttsVoice: rt.ttsVoice,
+      asrProvider: rt.asrProvider,
+      asrModel: rt.asrModel,
+      defaultImageStyle: rt.defaultImageStyle,
+      hasOpenRouterKey: !!rt.openrouterKey,
+      hasGeminiKey: !!rt.geminiKey,
+      hasLlmKey: rt.llmProvider === 'antigravity' ? rt.hasAgy : !!rt.llmApiKey,
+      hasImageKey: rt.imageProvider === 'antigravity' ? rt.hasAgy : !!rt.imageApiKey,
+      hasTtsKey: !!rt.ttsApiKey,
+      hasAsrKey: !!rt.asrApiKey,
+      voices: Array.from(GEMINI_TTS_VOICES),
     });
-
   } catch (err) {
     console.error('[AI:config] Error:', err);
     res.status(500).json({ error: 'Failed to read AI configuration.' });
   }
 });
 
-// ---------------------------------------------------------------------------
-// POST /config/test — Test API Connection
-// ---------------------------------------------------------------------------
-
-/**
- * Tests connectivity for a given AI service tab by making a minimal API call.
- * Used by the admin panel "Test Connection" button.
- *
- * Body: { tab: 'image'|'llm'|'tts'|'asr', config: { key: value } }
- *
- * For each tab, makes a lightweight request to verify the API key works:
- * - LLM: sends a tiny chat completion request
- * - Image: sends a small image gen request (or just validates the key)
- * - TTS: sends a short text for synthesis
- * - ASR: just verifies the endpoint is reachable
- */
-router.post('/config/test', async (req, res) => {
+router.post('/config', async (req, res) => {
   try {
-    const { tab } = req.body || {};
     const db = await getDb();
-
-    if (!tab) {
-      return res.status(400).json({ success: false, message: 'Missing "tab" in request body.' });
+    // Check admin status (in self-hosted single-user deployments the owner is admin)
+    const adminCheck = db.exec('SELECT is_admin FROM user_limits WHERE user_id = ?', [req.userId]);
+    const isAdmin = adminCheck.length > 0 && adminCheck[0].values[0]?.[0] === 1;
+    if (!isAdmin) {
+      return res.status(403).json({ error: 'Admin permission required to update server AI configuration.' });
     }
 
-    if (tab === 'llm') {
-      const provider = getConfig(db, 'llm_provider') || 'hyprlab';
-      const model = getConfig(db, 'llm_model') || 'gemini-3-flash';
-      const apiKey = getConfig(db, 'llm_api_key');
-      const endpoint = getConfig(db, 'llm_endpoint') || 'https://api.hyprlab.io/v1beta';
+    const body = req.body || {};
+    const plainFields = {
+      llmProvider: 'llm_provider',
+      llmModel: 'llm_model',
+      llmEndpoint: 'llm_endpoint',
+      imageProvider: 'image_provider',
+      imageModel: 'image_model',
+      imageEndpoint: 'image_endpoint',
+      ttsProvider: 'tts_provider',
+      ttsModel: 'tts_model',
+      ttsVoice: 'tts_voice',
+      asrProvider: 'asr_provider',
+      asrModel: 'asr_model',
+      defaultImageStyle: 'default_image_style',
+    };
 
-      if (!apiKey) {
-        return res.json({ success: false, message: 'No LLM API key configured. Save one first.' });
+    for (const [prop, dbKey] of Object.entries(plainFields)) {
+      if (typeof body[prop] === 'string' && body[prop].trim() !== '') {
+        setConfig(db, dbKey, body[prop].trim(), false);
       }
-
-      // Gemini-style test (works for HyprLab and Google)
-      if (provider === 'gemini' || provider === 'hyprlab') {
-        const base = (endpoint || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
-        const url = `${base}/models/${model}:generateContent?key=${apiKey}`;
-        const testRes = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: 'Say "ok"' }] }],
-            generationConfig: { maxOutputTokens: 5 },
-          }),
-        });
-        if (testRes.ok) {
-          return res.json({ success: true, message: `LLM connection OK (${model} via ${provider})` });
-        }
-        const errText = await testRes.text();
-        return res.json({ success: false, message: `LLM error ${testRes.status}: ${errText.slice(0, 200)}` });
-      }
-
-      // OpenAI-compatible test
-      const url = `${endpoint}/chat/completions`;
-      const testRes = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-        body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Say ok' }], max_tokens: 5 }),
-      });
-      if (testRes.ok) {
-        return res.json({ success: true, message: `LLM connection OK (${model})` });
-      }
-      const errText = await testRes.text();
-      return res.json({ success: false, message: `LLM error ${testRes.status}: ${errText.slice(0, 200)}` });
-
-    } else if (tab === 'image') {
-      const apiKey = getConfig(db, 'image_api_key');
-      if (!apiKey) {
-        return res.json({ success: false, message: 'No image API key configured. Save one first.' });
-      }
-      return res.json({ success: true, message: 'Image API key is configured. Generate an image to fully test.' });
-
-    } else if (tab === 'tts') {
-      const apiKey = getConfig(db, 'tts_api_key');
-      if (!apiKey) {
-        return res.json({ success: false, message: 'No TTS API key configured. Save one first.' });
-      }
-      return res.json({ success: true, message: 'TTS API key is configured. Generate speech to fully test.' });
-
-    } else if (tab === 'asr') {
-      const apiKey = getConfig(db, 'asr_api_key');
-      if (!apiKey) {
-        return res.json({ success: false, message: 'No ASR API key configured. Save one first.' });
-      }
-      return res.json({ success: true, message: 'ASR API key is configured. Transcribe audio to fully test.' });
-
-    } else {
-      return res.json({ success: false, message: `Unknown tab: ${tab}` });
     }
 
+    const secretFields = {
+      openrouterApiKey: 'openrouter_api_key',
+      geminiApiKey: 'gemini_api_key',
+      llmApiKey: 'llm_api_key',
+      imageApiKey: 'image_api_key',
+      ttsApiKey: 'tts_api_key',
+      asrApiKey: 'asr_api_key',
+    };
+
+    for (const [prop, dbKey] of Object.entries(secretFields)) {
+      if (typeof body[prop] === 'string' && body[prop].trim() !== '') {
+        setConfig(db, dbKey, body[prop].trim(), true);
+      }
+    }
+
+    saveDb();
+    const rt = resolveRuntimeConfig(db);
+    res.json({
+      success: true,
+      llmProvider: rt.llmProvider,
+      llmModel: rt.llmModel,
+      imageProvider: rt.imageProvider,
+      imageModel: rt.imageModel,
+      ttsProvider: rt.ttsProvider,
+      ttsModel: rt.ttsModel,
+      ttsVoice: rt.ttsVoice,
+      asrProvider: rt.asrProvider,
+      asrModel: rt.asrModel,
+      hasOpenRouterKey: !!rt.openrouterKey,
+      hasGeminiKey: !!rt.geminiKey,
+    });
   } catch (err) {
-    console.error('[AI:config/test] Error:', err);
-    res.status(500).json({ success: false, message: err.message || 'Test failed.' });
+    console.error('[AI:config:save] Error:', err);
+    res.status(500).json({ error: err.message || 'Failed to save AI configuration.' });
   }
 });
 
 // ---------------------------------------------------------------------------
-// Exports
+// POST /config/test — Test AI Connectivity
 // ---------------------------------------------------------------------------
+
+router.post('/config/test', async (req, res) => {
+  try {
+    const { tab } = req.body || {};
+    const db = await getDb();
+    const rt = resolveRuntimeConfig(db);
+
+    if (tab === 'llm') {
+      if (rt.llmProvider === 'antigravity') {
+        const r = await agyChat([{ role: 'user', content: 'Reply with ONLY the word OK.' }], {
+          model: rt.llmModel || 'gemini-helium-low',
+          timeoutMs: 30_000,
+        });
+        return res.json({ success: true, message: `Antigravity LLM OK (${rt.llmModel}): ${r.content.slice(0, 40)}` });
+      }
+      return res.json({
+        success: !!rt.llmApiKey,
+        message: rt.llmApiKey ? `${rt.llmProvider} (${rt.llmModel}) configured` : 'No LLM API key configured.',
+      });
+    }
+    if (tab === 'image') {
+      if (rt.imageProvider === 'antigravity') {
+        return res.json({ success: rt.hasAgy, message: rt.hasAgy ? 'Antigravity Nano Banana 3 ready.' : 'agy CLI unavailable.' });
+      }
+      return res.json({ success: !!rt.imageApiKey, message: rt.imageApiKey ? `${rt.imageProvider} image ready.` : 'No image key configured.' });
+    }
+    if (tab === 'tts') {
+      return res.json({ success: !!rt.ttsApiKey, message: rt.ttsApiKey ? `${rt.ttsProvider} TTS (${rt.ttsModel}) ready.` : 'No TTS key configured.' });
+    }
+    if (tab === 'asr') {
+      return res.json({ success: !!rt.asrApiKey, message: rt.asrApiKey ? `${rt.asrProvider} ASR (${rt.asrModel}) ready.` : 'No ASR key configured.' });
+    }
+    res.json({ success: false, message: `Unknown tab: ${tab}` });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message || 'Test failed.' });
+  }
+});
 
 module.exports = router;

@@ -34,15 +34,16 @@
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom';
-import { ArrowLeft, Undo2, Settings, Volume2, VolumeX, ChevronDown, ChevronUp, GripHorizontal, GripVertical, MoveVertical, Pencil, Brain, FileText, Lightbulb, Eye, BookOpen } from 'lucide-react';
+import { ArrowLeft, Undo2, Settings, Volume2, VolumeX, ChevronDown, ChevronUp, GripHorizontal, GripVertical, MoveVertical, Pencil, Brain, FileText, Lightbulb, Eye, BookOpen, Home, Users, Sparkles, Columns, Maximize2, X } from 'lucide-react';
 import { Howl } from 'howler';
 import { usePlayerStore } from '@stores/usePlayerStore';
 import { useProjectStore, suppressHistoryRecording, cancelPendingAutoSave } from '@stores/useProjectStore';
 import { useEditorStore } from '@stores/useEditorStore';
 import { useImageGenStore } from '@stores/useImageGenStore';
+import { authFetch } from '@services/authService';
 import { streamTTS, TTSPlayer } from '@/services/ttsService';
 import * as projectsDB from '@/db/projectsDB';
-import type { Project, SceneNode, StoryNode, StoryEdge, ModifierNode, SceneDisplayData, PlayerChoice, Entity } from '@/types';
+import type { Project, SceneNode, StoryNode, StoryEdge, ModifierNode, SceneDisplayData, PlayerChoice, Entity, EntityCategory } from '@/types';
 import HUD from './HUD';
 import DialogBox from './DialogBox';
 import ChoiceList from './ChoiceList';
@@ -52,6 +53,9 @@ import CuriosityPanel from './CuriosityPanel';
 import CharacterLensPanel from './CharacterLensPanel';
 import StorytellerChatPanel from './StorytellerChatPanel';
 import StatusBox from './StatusBox';
+import EntityManager from '@components/entities/EntityManager';
+import ReferenceApprovalOverlay, { type ReferenceProposalItem } from '@components/media/ReferenceApprovalOverlay';
+import { AISettingsModal } from '@components/settings/AISettingsModal';
 import { Modal } from '@components/common';
 import { generateOpenWorldScene, type OpenWorldStatus, type OpenWorldResult } from '@/services/openWorldService';
 import { generateId } from '@/utils/idGenerator';
@@ -143,6 +147,13 @@ export default function AdventureEngine() {
   const [showCuriosity, setShowCuriosity] = useState(false);
   const [showCharacterLens, setShowCharacterLens] = useState(false);
   const [showStorytellerChat, setShowStorytellerChat] = useState(false);
+  const [showEntityManager, setShowEntityManager] = useState(false);
+  const [entityManagerCategory, setEntityManagerCategory] = useState<EntityCategory>('character');
+  const [showAISettings, setShowAISettings] = useState(false);
+  const [splitScreenMode, setSplitScreenMode] = useState(true);
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
+  const [pendingProposals, setPendingProposals] = useState<ReferenceProposalItem[]>([]);
+  const [showApprovalOverlay, setShowApprovalOverlay] = useState(false);
   const [curiosityFacts, setCuriosityFacts] = useState<any[]>([]);
   const [characterMindStates, setCharacterMindStates] = useState<Record<string, any>>({});
   const [storytellerMessages, setStorytellerMessages] = useState<any[]>([]);
@@ -648,9 +659,8 @@ export default function AdventureEngine() {
    */
   const startTTS = useCallback((text: string, targetNodeId: string) => {
     const settings = useImageGenStore.getState();
-    // TTS works with either Google API key (direct) or HyprLab key (proxied)
-    const hasTtsKey = !!(settings.googleApiKey || settings.apiKey);
-    if (!settings.tts.enabled || !hasTtsKey) return;
+    // Server manages OpenRouter (google/gemini-3.8-flash-lite-tts) & Gemini TTS credentials
+    if (!settings.tts.enabled) return;
     if (!text || text.trim().length < 10) return;
 
     // Don't re-generate if already generating for this node
@@ -666,14 +676,15 @@ export default function AdventureEngine() {
     const voiceVolume = (preferences.voiceVolume ?? 1) * (preferences.masterVolume ?? 1);
     const player = new TTSPlayer(voiceVolume);
     ttsPlayerRef.current = player;
+    const projectEntities = useProjectStore.getState().currentProject?.entities || [];
 
-    console.log(`[TTS] Starting early TTS for node ${targetNodeId}`);
+    console.log(`[TTS] Starting chunked multi-voice TTS for node ${targetNodeId}`);
 
     const handle = streamTTS(
       text,
       // onChunkReady — enqueue for sequential playback
       (chunk) => {
-        console.log(`[TTS] Chunk ${chunk.index} ready`);
+        console.log(`[TTS] Chunk ${chunk.index} ready (${chunk.speaker || 'Narrator'} / ${chunk.voice || 'default'})`);
         setTtsState('playing');
         player.enqueue(chunk.dataUrl);
       },
@@ -703,6 +714,7 @@ export default function AdventureEngine() {
           });
         }
       },
+      projectEntities
     );
 
     ttsHandleRef.current = handle;
@@ -1340,19 +1352,17 @@ export default function AdventureEngine() {
       ? interpolateVariables(node.data.speakerName)
       : undefined;
 
-    // Build scene data — convert base64 data URLs to blob URLs to keep
-    // multi-megabyte strings out of the JS heap. Only ~50 byte blob URL
-    // pointers are stored in state; the binary data lives in browser-managed
-    // native blob storage (outside V8, can be paged to disk).
+    const rawBg = node.data.backgroundImage;
+    const rawMusic = node.data.backgroundMusic;
+    const rawVoice = node.data.voiceoverAudio;
+
     const sceneData: SceneDisplayData = {
       nodeId: node.id,
-      backgroundImage: getBlobUrl(node.data.backgroundImage),
+      backgroundImage: rawBg && !rawBg.startsWith('asset:') ? getBlobUrl(rawBg) : undefined,
       speakerName: interpolatedSpeakerName,
       storyText: interpolatedStoryText,
-      choices: node.data.choices.map((choice) => ({
+      choices: (node.data.choices || []).map((choice) => ({
         id: choice.id,
-        // Defensive: choice.label can be a string or an object {label, text} if
-        // the AI returned a non-standard format. Normalize to string.
         label: interpolateVariables(
           typeof choice.label === 'string' ? choice.label
           : typeof choice.label === 'object' && choice.label !== null
@@ -1360,16 +1370,40 @@ export default function AdventureEngine() {
             : String(choice.label ?? '')
         ),
         icon: choice.icon,
-        isAvailable: true, // Full implementation would check conditions
+        isAvailable: true,
         targetNodeId: findNextNode(proj, node.id, choice.id) || undefined,
       })),
-      backgroundMusic: getBlobUrl(node.data.backgroundMusic),
+      backgroundMusic: rawMusic && !rawMusic.startsWith('asset:') ? getBlobUrl(rawMusic) : undefined,
       musicKeepPlaying: node.data.musicKeepPlaying,
-      voiceover: getBlobUrl(node.data.voiceoverAudio),
+      voiceover: rawVoice && !rawVoice.startsWith('asset:') ? getBlobUrl(rawVoice) : undefined,
       voiceoverAutoplay: node.data.voiceoverAutoplay,
     };
 
     setCurrentScene(sceneData);
+
+    // Lazily hydrate any `asset:<id>` media on-demand (supports 10,000+ scene projects smoothly!)
+    if (
+      rawBg?.startsWith('asset:') ||
+      rawMusic?.startsWith('asset:') ||
+      rawVoice?.startsWith('asset:')
+    ) {
+      const targetNodeId = node.id;
+      Promise.all([
+        rawBg?.startsWith('asset:') ? projectsDB.ensureAssetBlobUrl(rawBg, proj.id) : Promise.resolve(''),
+        rawMusic?.startsWith('asset:') ? projectsDB.ensureAssetBlobUrl(rawMusic, proj.id) : Promise.resolve(''),
+        rawVoice?.startsWith('asset:') ? projectsDB.ensureAssetBlobUrl(rawVoice, proj.id) : Promise.resolve(''),
+      ]).then(([bgUrl, musicUrl, voiceUrl]) => {
+        const cur = usePlayerStore.getState().currentScene;
+        if (!cur || cur.nodeId !== targetNodeId) return;
+        const patch: Partial<SceneDisplayData> = {};
+        if (bgUrl) patch.backgroundImage = bgUrl;
+        if (musicUrl) patch.backgroundMusic = musicUrl;
+        if (voiceUrl) patch.voiceover = voiceUrl;
+        if (Object.keys(patch).length > 0) {
+          usePlayerStore.getState().setCurrentScene({ ...cur, ...patch });
+        }
+      }).catch(() => {});
+    }
 
     // Extract curiosity facts and character mind states from the stored
     // AI response (if any). This enables the Curiosity and Character Lens
@@ -2272,7 +2306,7 @@ export default function AdventureEngine() {
         owUserImagesRef.current = undefined;
 
         // --- Create new entities ---
-        const newEntityIdMap: Record<string, string> = {}; // temp index → real ID
+        const newEntityIdMap: Record<string, string> = {}; // temp name → real ID
         if (result.newEntities && result.newEntities.length > 0) {
           for (const ne of result.newEntities) {
             const entityId = generateId('entity');
@@ -2285,6 +2319,8 @@ export default function AdventureEngine() {
               name: ne.name,
               description: ne.description || '',
               summary: ne.summary || '',
+              isPlayerCharacter: !!ne.isPlayerCharacter,
+              ttsVoice: ne.ttsVoice || undefined,
               profile: ne.profile || {},
             } as Entity);
             newEntityIdMap[ne.name] = entityId;
@@ -2339,25 +2375,14 @@ export default function AdventureEngine() {
           }
         }
 
-        // --- Generate entity reference images ---
-        // When new entities are introduced (or existing ones lack a reference image),
-        // generate a 512x512 portrait using the scene's background image as a style
-        // and context reference. This ensures the portrait matches the art style and
-        // captures the entity as it appeared when first introduced. The scene image
-        // is converted from blob URL back to base64 for the Gemini API's multimodal
-        // input (referenceImages array). For non-Gemini providers, only text prompts
-        // are used since they don't support reference images.
+        // --- Generate entity reference images & queue for interactive Approval Overlay ---
         const imageGenPromises: Promise<void>[] = [];
         const settings = useImageGenStore.getState();
-        const hasImageKey = settings.provider === 'gemini' ? !!settings.googleApiKey : !!settings.apiKey;
 
-        if (hasImageKey) {
-          // Retrieve the scene background image as base64 for use as a reference.
-          // This allows the image gen API to match the art style and visual context
-          // of the scene where the entity was introduced.
+        {
           let sceneImageBase64: string | null = null;
           const sceneBackgroundUrl = usePlayerStore.getState().currentScene?.backgroundImage;
-          if (sceneBackgroundUrl && settings.provider === 'gemini') {
+          if (sceneBackgroundUrl && !sceneBackgroundUrl.includes('dreamroom')) {
             try {
               if (sceneBackgroundUrl.startsWith('data:')) {
                 sceneImageBase64 = sceneBackgroundUrl;
@@ -2369,47 +2394,62 @@ export default function AdventureEngine() {
             }
           }
 
-          /**
-           * Generate a reference image for a single entity.
-           *
-           * Uses the scene's background image as a style/context reference (Gemini only)
-           * so the portrait matches the scene's art style and visual context. The prompt
-           * explicitly describes which entity to focus on, ensuring the correct subject
-           * is isolated from potentially multi-character scenes.
-           */
           const genEntityImage = async (entityId: string, prompt: string) => {
             try {
+              const ent = useProjectStore.getState().currentProject?.entities?.find((e) => e.id === entityId);
+              if (!ent) return;
+              // NEVER auto-generate portraits for abstract concepts or overwrite an existing reference image!
+              if (ent.category === 'concept') return;
+              if (ent.referenceImage && ent.referenceImage.trim().length > 0) {
+                console.log(`[AdventureEngine] Skipping ref gen for ${ent.name} — already has a referenceImage`);
+                return;
+              }
+
               const styleTag = settings.defaultImageStyle?.trim();
               const fullPrompt = styleTag ? `${prompt}. Style: ${styleTag}` : prompt;
 
-              // Build reference images array: include scene background if available
-              // so the portrait matches the art style and visual context of the scene
-              const referenceImages: string[] = [];
+              const referenceImages: Array<{ dataUrl: string; label: string }> = [];
               if (sceneImageBase64) {
-                referenceImages.push(sceneImageBase64);
+                referenceImages.push({ dataUrl: sceneImageBase64, label: 'Scene Visual Style Reference' });
               }
 
-              const res = await fetch('/api/generate-image', {
+              const isChar = ent.category === 'character';
+              const res = await authFetch('/api/v2/ai/generate-image', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   prompt: fullPrompt,
-                  width: 512,
-                  height: 512,
-                  provider: settings.provider,
-                  apiKey: settings.apiKey,
-                  model: settings.model,
-                  endpoint: settings.endpoint,
-                  googleApiKey: settings.googleApiKey,
-                  geminiImageModel: settings.geminiImageModel,
+                  width: isChar ? 768 : 1024,
+                  height: isChar ? 1024 : 768,
+                  mode: isChar ? 'portrait' : 'scene',
                   referenceImages,
                 }),
               });
               if (res.ok) {
                 const data = await res.json();
-                if (data.imageUrl) {
-                  useProjectStore.getState().updateEntity(entityId, { referenceImage: data.imageUrl });
-                  console.log(`[AdventureEngine] Generated ref image for entity ${entityId} (with ${referenceImages.length} reference images)`);
+                const imgUrl = data.dataUrl || data.imageUrl;
+                if (imgUrl) {
+                  useProjectStore.getState().updateEntity(entityId, { referenceImage: imgUrl });
+                  // Queue proposal in Reference Approval Overlay so user can approve, tweak (text/ASR), upload own, or generate Style Sheet!
+                  setPendingProposals((prev) => {
+                    const filtered = prev.filter((p) => p.entityId !== entityId);
+                    return [
+                      ...filtered,
+                      {
+                        entityId,
+                        entityName: ent.name,
+                        category: ent.category,
+                        isPlayerCharacter: ent.isPlayerCharacter,
+                        description: ent.description || ent.summary || '',
+                        prompt,
+                        imageDataUrl: imgUrl,
+                        styleSheetDataUrl: ent.styleSheetImage,
+                        stage: 'portrait',
+                      },
+                    ];
+                  });
+                  setShowApprovalOverlay(true);
+                  console.log(`[AdventureEngine] Proposed ref image for ${ent.name} (${entityId})`);
                 }
               }
             } catch (err) {
@@ -2436,7 +2476,6 @@ export default function AdventureEngine() {
                 ...(sceneData.linkedCharacters || []),
                 ...(sceneData.linkedLocations || []),
                 ...(sceneData.linkedObjects || []),
-                ...(sceneData.linkedConcepts || []),
               ];
               for (const eid of allLinked) {
                 // Skip if already handled by generateEntityImages
@@ -2520,7 +2559,7 @@ export default function AdventureEngine() {
             }
             // Keep ALL entity assets (needed for image generation reference)
             for (const entity of (proj.entities || [])) {
-              for (const f of ['referenceImage', 'referenceVoice', 'defaultMusic'] as const) {
+              for (const f of ['referenceImage', 'styleSheetImage', 'referenceVoice', 'defaultMusic'] as const) {
                 const v = (entity as any)[f];
                 if (typeof v === 'string' && v.startsWith('blob:')) retainSet.add(v);
               }
@@ -2614,16 +2653,12 @@ export default function AdventureEngine() {
     const controller = new AbortController();
     storytellerAbortRef.current = () => controller.abort();
 
-    fetch('/api/storyteller-chat', {
+    authFetch('/api/v2/ai/storyteller-chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         message: text,
         systemPrompt,
-        provider: writer.provider,
-        model: writer.model,
-        apiKey,
-        endpoint: writer.endpoint,
         gameContext,
       }),
       signal: controller.signal,
@@ -2756,11 +2791,36 @@ export default function AdventureEngine() {
     );
   }
 
+  const isDreamRoomScene = currentScene.backgroundImage?.includes('dreamroom')
+    || project.nodes.find((n) => n.id === currentScene.nodeId)?.label === 'The Dream Room';
+
+  const handleExitTo = async (destPath: string) => {
+    try {
+      if (owAbortRef.current) owAbortRef.current();
+      await autosave();
+      if (openWorldMode) {
+        const projStore = useProjectStore.getState();
+        if (projStore.currentProject) {
+          await projStore.saveProject();
+        }
+      }
+    } catch (err) {
+      console.error('[AdventureEngine] Error during exit save:', err);
+    }
+    if (session?.currentNodeId) {
+      useEditorStore.getState().setFocusNodeId(session.currentNodeId);
+    }
+    setOpenWorldMode(false);
+    navigate(destPath);
+  };
+
+  const liveEntities = useProjectStore.getState().currentProject?.entities || project.entities || [];
+  const activeSceneImageSrc = currentScene.backgroundImage || prevImage || prevImageRef.current;
+
   return (
-    <div className={`h-screen relative overflow-hidden ${themeClass}`}>
-      {/* Background Image with crossfade */}
-      <div className="absolute inset-0 z-0">
-        {/* Previous image layer — shown during crossfade or when new image is loading */}
+    <div className={`h-screen w-screen relative overflow-hidden ${themeClass} bg-gray-950`}>
+      {/* Fullscreen Background Image (Cinema mode OR subtle backdrop behind Split mode) */}
+      <div className={`absolute inset-0 z-0 ${openWorldMode && splitScreenMode ? 'opacity-20 blur-xl scale-105' : ''}`}>
         {(prevImage || (!currentScene.backgroundImage && prevImageRef.current)) && (
           <img
             src={getBlobUrl(prevImage || prevImageRef.current)}
@@ -2768,7 +2828,6 @@ export default function AdventureEngine() {
             className="absolute inset-0 w-full h-full object-cover"
           />
         )}
-        {/* Current image layer — fades in over 1.5s */}
         {currentScene.backgroundImage ? (
           <img
             src={getBlobUrl(currentScene.backgroundImage)}
@@ -2776,81 +2835,286 @@ export default function AdventureEngine() {
             className="absolute inset-0 w-full h-full object-cover"
             style={{
               opacity: imageOpacity,
-              transition: 'opacity 2s ease-in-out',
+              transition: 'opacity 1.5s ease-in-out',
             }}
           />
         ) : !prevImage ? (
-          <div className="w-full h-full bg-gradient-to-br from-gray-900 to-gray-800" />
+          <div className="w-full h-full bg-gradient-to-br from-gray-950 via-slate-900 to-gray-900" />
         ) : null}
-        {/* Overlay for readability */}
-        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-black/30" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-black/50" />
       </div>
 
       {/* HUD Layer */}
-      <div className="absolute inset-0 z-10 pointer-events-none">
-        <HUD
-          variables={session?.variables || {}}
-          variableDefinitions={project?.globalVariables || []}
-        />
-      </div>
+      {(!openWorldMode || !splitScreenMode) && (
+        <div className="absolute inset-0 z-10 pointer-events-none">
+          <HUD
+            variables={session?.variables || {}}
+            variableDefinitions={project?.globalVariables || []}
+          />
+        </div>
+      )}
 
-      {/* Top Bar */}
-      <div className="absolute top-0 left-0 right-0 z-20 p-4 flex justify-between items-center">
-        <div className="flex items-center gap-2">
-        {/* Back to Editor button */}
-        <button
-          onClick={async () => {
-            try {
-              if (owAbortRef.current) owAbortRef.current();
-              await autosave();
-              // Save project with any new OW-generated nodes to DB
-              if (openWorldMode) {
-                const projStore = useProjectStore.getState();
-                if (projStore.currentProject) {
-                  await projStore.saveProject();
-                }
-              }
-            } catch (err) {
-              console.error('[AdventureEngine] Error during exit save:', err);
-            }
-            // Tell editor to center on the scene we were last viewing
-            if (session?.currentNodeId) {
-              useEditorStore.getState().setFocusNodeId(session.currentNodeId);
-            }
-            setOpenWorldMode(false);
-            navigate(isCowriteMode ? `/cowrite/edit/${projectId}` : `/edit/${projectId}`);
-          }}
-          className="p-2 rounded-lg bg-black/30 hover:bg-black/50 text-white/70 hover:text-white transition-colors"
-          title="Back to Editor (auto-saves progress)"
-        >
-          <ArrowLeft size={24} />
-        </button>
-
-        {/* Go Back to Previous Scene — only in OW mode with history */}
-        {openWorldMode && session && session.history.length > 0 && !owGenerating && (
+      {/* Top Navigation & Controls Bar */}
+      <div className="absolute top-0 left-0 right-0 z-30 px-2.5 sm:px-4 py-2.5 flex justify-between items-center gap-2 bg-gradient-to-b from-black/75 via-black/40 to-transparent">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          {/* Home / Start Menu */}
           <button
-            onClick={handleGoBackScene}
-            className="p-2 rounded-lg bg-black/30 hover:bg-black/50 text-white/70 hover:text-white transition-colors"
-            title="Go back to previous scene"
+            onClick={() => handleExitTo('/')}
+            className="p-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/80 hover:text-white transition-colors"
+            title="Start Menu (auto-saves)"
           >
-            <Undo2 size={24} />
+            <Home size={18} />
           </button>
-        )}
+
+          {/* Back to Node Editor (Backend Overview) */}
+          <button
+            onClick={() => handleExitTo(isCowriteMode ? `/cowrite/edit/${projectId}` : `/edit/${projectId}`)}
+            className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/80 hover:text-white transition-colors text-xs"
+            title="Inspect Backend Node Graph & Editor"
+          >
+            <ArrowLeft size={16} />
+            <span className="hidden md:inline">Node Editor</span>
+          </button>
+
+          {/* Undo Scene */}
+          {openWorldMode && session && session.history.length > 0 && !owGenerating && (
+            <button
+              onClick={handleGoBackScene}
+              className="p-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/80 hover:text-white transition-colors"
+              title="Go back to previous scene"
+            >
+              <Undo2 size={18} />
+            </button>
+          )}
         </div>
 
-        {/* Settings */}
-        <button
-          onClick={toggleMenu}
-          className="p-2 rounded-lg bg-black/30 hover:bg-black/50 text-white/70 hover:text-white transition-colors"
-          title="Menu"
-        >
-          <Settings size={24} />
-        </button>
+        {/* Center/Right Action Pills */}
+        <div className="flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
+          {/* Pending Reference Image Proposals Badge */}
+          {pendingProposals.length > 0 && (
+            <button
+              onClick={() => setShowApprovalOverlay(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-purple-600/85 hover:bg-purple-500 text-white text-xs font-semibold border border-purple-300/40 shadow-lg shadow-purple-600/30 animate-pulse"
+              title="Review proposed character & location reference images"
+            >
+              <Sparkles size={14} />
+              <span>Portraits ({pendingProposals.length})</span>
+            </button>
+          )}
+
+          {/* Cast & Entities Drawer */}
+          {openWorldMode && (
+            <button
+              onClick={() => {
+                setEntityManagerCategory('character');
+                setShowEntityManager(true);
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/85 hover:text-white text-xs transition-colors"
+              title="Characters, Style Sheets, Locations, Objects & Voices"
+            >
+              <Users size={16} className="text-purple-300" />
+              <span className="hidden sm:inline">Cast &amp; World</span>
+              {liveEntities.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-purple-500/30 text-purple-200 text-[10px] font-mono">
+                  {liveEntities.length}
+                </span>
+              )}
+            </button>
+          )}
+
+          {/* TTS Voiceover Play/Mute */}
+          <button
+            onClick={handleToggleTTS}
+            className={`p-2 rounded-lg border transition-colors ${
+              ttsState === 'playing' || ttsState === 'loading'
+                ? 'bg-emerald-600/50 border-emerald-400/50 text-emerald-200'
+                : 'bg-black/45 hover:bg-black/70 border-white/10 text-white/75 hover:text-white'
+            }`}
+            title={ttsState === 'playing' ? 'Stop narration' : 'Narrate scene (Gemini TTS)'}
+          >
+            {ttsState === 'playing' || ttsState === 'loading' ? <Volume2 size={18} /> : <VolumeX size={18} />}
+          </button>
+
+          {/* Split-Screen / Cinema Toggle (Desktop) */}
+          {openWorldMode && (
+            <button
+              onClick={() => setSplitScreenMode((s) => !s)}
+              className="hidden lg:flex items-center gap-1 p-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/75 hover:text-white transition-colors"
+              title={splitScreenMode ? 'Switch to Fullscreen Cinema overlay' : 'Switch to Split Story + Right Screen Image'}
+            >
+              {splitScreenMode ? <Maximize2 size={17} /> : <Columns size={17} />}
+            </button>
+          )}
+
+          {/* AI & Voice Settings */}
+          <button
+            onClick={() => setShowAISettings(true)}
+            className="p-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/75 hover:text-white transition-colors"
+            title="AI, Image, Voice (TTS) & Mic Settings"
+          >
+            <Settings size={18} />
+          </button>
+        </div>
       </div>
 
-      {/* Main Content (Dialog + Choices) */}
+      {/* ===================================================================== */}
+      {/* LAYOUT A: RESPONSIVE SPLIT-SCREEN (Open World default)                */}
+      {/*   - Desktop (lg+): Left = Story + Choices + Input | Right = Scene Art */}
+      {/*   - Mobile (<lg):  Top = Scene Art Banner | Bottom = Story + Input    */}
+      {/* ===================================================================== */}
+      {openWorldMode && splitScreenMode ? (
+        <div className="relative z-20 h-full w-full pt-14 flex flex-col lg:flex-row overflow-hidden">
+          {/* RIGHT SCREEN ON DESKTOP / TOP BANNER ON MOBILE: Scene Visual Stage */}
+          <div className="order-1 lg:order-2 w-full lg:w-[48%] xl:w-[50%] h-[30vh] sm:h-[34vh] lg:h-full flex-shrink-0 p-2.5 sm:p-4 lg:pl-2 flex flex-col gap-2">
+            <div
+              onClick={() => activeSceneImageSrc && setImageLightboxOpen(true)}
+              className="relative flex-1 rounded-2xl overflow-hidden bg-black/60 border border-white/10 shadow-2xl cursor-zoom-in group"
+              title="Click to inspect full-size scene image"
+            >
+              {activeSceneImageSrc ? (
+                <img
+                  src={getBlobUrl(activeSceneImageSrc)}
+                  alt="Current scene illustration"
+                  className="w-full h-full object-cover transition-opacity duration-700"
+                  style={{ opacity: imageOpacity }}
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center text-white/40 text-xs gap-2 p-6 text-center">
+                  <Sparkles className="w-8 h-8 text-purple-400/50 animate-pulse" />
+                  <span>Scene image will appear here</span>
+                </div>
+              )}
+
+              {/* Subtle status badge over right screen when generating */}
+              {owGenerating && (
+                <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-sm border border-purple-400/40 text-[11px] text-purple-200 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 animate-spin" />
+                  <span>Generating next beat...</span>
+                </div>
+              )}
+
+              <div className="absolute bottom-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity px-2 py-1 rounded-md bg-black/70 text-[11px] text-white/80 pointer-events-none">
+                Zoom
+              </div>
+            </div>
+
+            {/* Quick Entity Portrait Strip under the Right Screen (Desktop) */}
+            {liveEntities.length > 0 && (
+              <div className="hidden lg:flex items-center gap-2 overflow-x-auto py-1 px-1">
+                {liveEntities.slice(0, 8).map((ent) => (
+                  <button
+                    key={ent.id}
+                    onClick={() => {
+                      setPendingProposals([{
+                        entityId: ent.id,
+                        entityName: ent.name,
+                        category: ent.category,
+                        isPlayerCharacter: ent.isPlayerCharacter,
+                        description: ent.description || ent.summary || '',
+                        prompt: ent.summary || ent.description?.slice(0, 350) || ent.name,
+                        imageDataUrl: ent.referenceImage,
+                        styleSheetDataUrl: ent.styleSheetImage,
+                        stage: 'portrait',
+                      }]);
+                      setShowApprovalOverlay(true);
+                    }}
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-black/50 hover:bg-black/75 border border-white/10 hover:border-purple-400/50 transition-colors flex-shrink-0"
+                    title={`${ent.name} — Click to view/refine portrait or generate Character Style Sheet`}
+                  >
+                    {ent.referenceImage && !ent.referenceImage.startsWith('asset:') ? (
+                      <img
+                        src={getBlobUrl(ent.referenceImage)}
+                        alt={ent.name}
+                        className="w-7 h-7 rounded-lg object-cover border border-white/20"
+                      />
+                    ) : (
+                      <div className="w-7 h-7 rounded-lg bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-[10px] text-purple-200 font-bold">
+                        {ent.name.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="text-left">
+                      <p className="text-xs font-medium text-white/90 leading-tight max-w-[110px] truncate">{ent.name}</p>
+                      <p className="text-[10px] text-white/45 leading-tight">
+                        {ent.isPlayerCharacter ? 'PC' : ent.category}
+                        {ent.styleSheetImage ? ' · Sheet ✓' : ''}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* LEFT SCREEN ON DESKTOP / BOTTOM AREA ON MOBILE: Story + Choices + Input */}
+          <div className="order-2 lg:order-1 flex-1 min-h-0 flex flex-col px-2.5 sm:px-4 pb-2.5 sm:pb-4 lg:pt-4 lg:pr-2 gap-2.5 overflow-hidden">
+            {/* Scrollable Story Text & Choices */}
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
+              {owGenerating ? (
+                <DialogBox
+                  speakerName="Narrator"
+                  text={owStreamText || 'Weaving the next scene...'}
+                  onComplete={() => {}}
+                  textSpeed={0}
+                  maxHeight={9999}
+                />
+              ) : (
+                <DialogBox
+                  speakerName={currentScene.speakerName}
+                  text={currentScene.storyText}
+                  onComplete={handleTypingComplete}
+                  textSpeed={dialogEditing ? 0 : preferences.textSpeed}
+                  maxHeight={9999}
+                  editable={dialogEditing}
+                  onTextChange={handleSceneTextEdit}
+                  ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
+                  onToggleTTS={handleToggleTTS}
+                />
+              )}
+
+              {/* Ready to Advance Banner */}
+              {owPendingResult && (
+                <button
+                  onClick={handleAdvanceToOwScene}
+                  className="w-full py-3.5 px-4 rounded-xl text-sm sm:text-base font-semibold bg-gradient-to-r from-amber-500 to-yellow-400 text-black hover:from-amber-400 hover:to-yellow-300 shadow-lg shadow-amber-500/30 animate-pulse transition-all"
+                >
+                  Continue to Next Scene →
+                </button>
+              )}
+
+              {/* Choices */}
+              {!isTyping && currentScene.choices.length > 0 && !owGenerating && !owPendingResult && !isDreamRoomScene && (
+                <ChoiceList
+                  choices={currentScene.choices}
+                  onSelect={handleChoice}
+                />
+              )}
+            </div>
+
+            {/* Pinned Open World Input + Mic Bar */}
+            {!owGenerating && (
+              <div className="flex-shrink-0">
+                <OpenWorldInput
+                  onSubmit={(text, attachedImages) => {
+                    owExistingChoiceRef.current = null;
+                    handleOpenWorldAction(text, attachedImages);
+                  }}
+                  disabled={owGenerating}
+                  placeholder={
+                    isDreamRoomScene
+                      ? 'Describe or paste your scenario — or tap the mic to speak! Characters, portraits & locations will be created automatically...'
+                      : 'What do you say or do? (or tap the mic to speak)'
+                  }
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+      /* ===================================================================== */
+      /* LAYOUT B: CLASSIC FULLSCREEN CINEMA OVERLAY                           */
+      /* ===================================================================== */
       <div
-        className="absolute bottom-0 left-0 right-0 z-20 p-6"
+        className="absolute bottom-0 left-0 right-0 z-20 p-3 sm:p-6"
         style={{ transform: `translateX(${dialogOffsetX}px)` }}
       >
         <div className="mx-auto relative" style={{ maxWidth: `${dialogWidth}px` }}>
@@ -2871,12 +3135,11 @@ export default function AdventureEngine() {
           {/* Collapsible dialog + choices area */}
           {!dialogCollapsed && (
             <div>
-              <div className="flex gap-6 items-end">
-                {/* Dialog Box — toolbar is INSIDE the dialog column so it stays
-                    directly above the text box regardless of choice list height */}
-                <div className="flex-1">
-                  {/* Toolbar: sits directly above the dialog box */}
-                  <div className="flex items-center justify-center gap-2 mb-1">
+              <div className="flex flex-col lg:flex-row gap-4 lg:gap-6 items-stretch lg:items-end">
+                {/* Dialog Box */}
+                <div className="flex-1 min-w-0">
+                  {/* Toolbar: hidden on narrow phones to prevent clutter */}
+                  <div className="hidden sm:flex items-center justify-center gap-2 mb-1">
                     <button
                       onClick={() => setDialogCollapsed(true)}
                       className="flex items-center gap-1 px-2 py-1 rounded bg-black/50 hover:bg-black/70 text-white/70 hover:text-white transition-colors border border-white/10"
@@ -3014,15 +3277,16 @@ export default function AdventureEngine() {
           )}
         </div>
       </div>
+      )}
 
       {/* Open World Status Box */}
       {openWorldMode && (
         <StatusBox statuses={owStatuses} isGenerating={owGenerating} />
       )}
 
-      {/* Side panel icons — right edge, vertically centered (Open World only) */}
+      {/* Side panel icons — hidden on narrow phones in split mode to avoid overlapping content */}
       {openWorldMode && !isLoading && (
-        <div className="fixed right-4 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-3">
+        <div className="hidden md:flex fixed right-3 bottom-4 z-30 flex-row gap-2">
           {/* Curiosity — Fun Facts */}
           <button
             onClick={() => setShowCuriosity(true)}
@@ -3062,8 +3326,8 @@ export default function AdventureEngine() {
         </div>
       )}
 
-      {/* Open World Debug: bottom-left button group */}
-      {openWorldMode && currentScene && (
+      {/* Open World Debug: bottom-left button group (Desktop only) */}
+      {openWorldMode && currentScene && !splitScreenMode && (
         <div className="fixed bottom-6 left-6 z-30 flex gap-2">
           {/* View AI Response (Brain icon) */}
           <button
@@ -3256,8 +3520,8 @@ export default function AdventureEngine() {
         </div>
       </Modal>
 
-      {/* Open World Mode Indicator */}
-      {openWorldMode && (
+      {/* Open World Mode Indicator (Cinema mode only — Split mode has dedicated top bar) */}
+      {openWorldMode && !splitScreenMode && (
         <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20">
           <span className="px-3 py-1 bg-purple-600/60 backdrop-blur-sm rounded-full text-xs text-white/80 border border-purple-400/30">
             Open World Mode
@@ -3267,6 +3531,78 @@ export default function AdventureEngine() {
 
       {/* System Menu */}
       {isMenuOpen && <SystemMenu />}
+
+      {/* Interactive Reference Image Approval Overlay (Portraits + Character Style Sheets) */}
+      <ReferenceApprovalOverlay
+        isOpen={showApprovalOverlay}
+        items={pendingProposals}
+        onClose={() => setShowApprovalOverlay(false)}
+        onApprovePortrait={(eid, dataUrl) => {
+          useProjectStore.getState().updateEntity(eid, { referenceImage: dataUrl });
+        }}
+        onApproveStyleSheet={(eid, dataUrl) => {
+          useProjectStore.getState().updateEntity(eid, { styleSheetImage: dataUrl });
+        }}
+        onRemoveImage={(eid, st) => {
+          useProjectStore.getState().updateEntity(
+            eid,
+            st === 'stylesheet' ? { styleSheetImage: undefined } : { referenceImage: undefined }
+          );
+        }}
+        onItemFinished={(eid) => {
+          setPendingProposals((prev) => prev.filter((p) => p.entityId !== eid));
+        }}
+      />
+
+      {/* In-Player Entity Manager (Characters, Style Sheets, Locations, Objects & Voices) */}
+      {showEntityManager && (
+        <div>
+          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-1 bg-editor-surface border border-purple-500/40 rounded-xl p-1 shadow-xl">
+            {(['character', 'location', 'object', 'concept'] as EntityCategory[]).map((cat) => (
+              <button
+                key={cat}
+                onClick={() => setEntityManagerCategory(cat)}
+                className={`px-3 py-1 rounded-lg text-xs font-medium capitalize transition-colors ${
+                  entityManagerCategory === cat
+                    ? 'bg-purple-600 text-white'
+                    : 'text-editor-muted hover:text-white'
+                }`}
+              >
+                {cat}s
+              </button>
+            ))}
+          </div>
+          <EntityManager
+            isOpen={showEntityManager}
+            onClose={() => setShowEntityManager(false)}
+            category={entityManagerCategory}
+          />
+        </div>
+      )}
+
+      {/* AI & Voice Settings Modal */}
+      <AISettingsModal isOpen={showAISettings} onClose={() => setShowAISettings(false)} />
+
+      {/* Fullscreen Image Lightbox */}
+      {imageLightboxOpen && activeSceneImageSrc && (
+        <div
+          onClick={() => setImageLightboxOpen(false)}
+          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4 cursor-zoom-out"
+        >
+          <button
+            onClick={() => setImageLightboxOpen(false)}
+            className="absolute top-4 right-4 p-2 rounded-full bg-white/10 hover:bg-white/20 text-white"
+            title="Close zoom"
+          >
+            <X size={20} />
+          </button>
+          <img
+            src={getBlobUrl(activeSceneImageSrc)}
+            alt="Full scene"
+            className="max-w-full max-h-full rounded-xl object-contain shadow-2xl"
+          />
+        </div>
+      )}
 
       {/* --- Side Panel Overlays (Open World feature panels) --- */}
 

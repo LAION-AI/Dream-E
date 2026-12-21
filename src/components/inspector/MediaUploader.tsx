@@ -15,10 +15,11 @@
  * =============================================================================
  */
 
-import React, { useRef, useState, useCallback, useMemo } from 'react';
+import React, { useRef, useState, useCallback, useMemo, useEffect } from 'react';
 import { Upload, X, Image as ImageIcon, Music, Mic } from 'lucide-react';
 import { useEditorStore } from '@stores/useEditorStore';
 import { getBlobUrl } from '@/utils/blobCache';
+import { ensureAssetBlobUrl } from '@/db/projectsDB';
 
 /**
  * MEDIA UPLOADER PROPS
@@ -90,8 +91,23 @@ export default function MediaUploader({
   // Error message
   const [error, setError] = useState<string | null>(null);
 
-  // Convert data URL to blob URL for rendering (keeps binary out of JS heap)
-  const displayUrl = useMemo(() => getBlobUrl(value), [value]);
+  // Convert data URL to blob URL for rendering, and lazily hydrate `asset:<id>` refs on-demand!
+  const syncUrl = useMemo(() => (value && !value.startsWith('asset:') ? getBlobUrl(value) : ''), [value]);
+  const [asyncAssetUrl, setAsyncAssetUrl] = useState<string>('');
+
+  useEffect(() => {
+    if (!value || !value.startsWith('asset:')) {
+      setAsyncAssetUrl('');
+      return;
+    }
+    let cancelled = false;
+    ensureAssetBlobUrl(value).then((url) => {
+      if (!cancelled && url) setAsyncAssetUrl(url);
+    });
+    return () => { cancelled = true; };
+  }, [value]);
+
+  const displayUrl = value?.startsWith('asset:') ? asyncAssetUrl : syncUrl;
 
   /**
    * Get accepted file types based on media type
