@@ -19,15 +19,35 @@ const fs = require('node:fs');
 const { createServerApp } = require('./index.cjs');
 
 const PORT = parseInt(process.env.PORT || '8895', 10);
-const HOST = process.env.HOST || '127.0.0.1';
+const HOST = process.env.HOST || '0.0.0.0';
 const MUSIC_SERVER_URL = (process.env.MUSIC_SERVER_URL || 'http://127.0.0.1:8930').replace(/\/+$/, '');
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 
 const app = express();
 
-// Trust reverse proxy headers (Cloudflare Tunnel)
+// Trust reverse proxy headers (Cloudflare Tunnel / Nginx / Caddy)
 app.set('trust proxy', 1);
+
+// CORS middleware — enables the native Android APK (https://appassets.androidplatform.net)
+// and remote clients to connect directly to Public IP:Port without requiring a tunnel.
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.setHeader('Access-Control-Max-Age', '86400');
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  next();
+});
 
 // Mount core Dream-E API at /api/v2
 const apiApp = createServerApp();

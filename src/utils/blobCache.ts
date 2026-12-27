@@ -132,14 +132,15 @@ export function getBlobUrl(src: string | undefined): string {
   }
 }
 
+import { isVaultUrl, vaultAssetIdFromUrl, vaultGetDataUrl } from '@services/nativeBridge';
+
 /**
- * Converts a blob URL back to a base64 data URL using the cached Blob.
- * If the blob URL is not in the store (e.g., evicted), falls back to
- * fetch() to retrieve the Blob from the browser's internal blob storage.
- * Returns null only if both methods fail (e.g., blob URL was revoked).
- * This is async because FileReader is used for reliable conversion.
+ * Converts a blob URL (or native private Vault URL) back to a base64 data URL.
  */
 export function blobUrlToBase64(blobUrl: string): Promise<string | null> {
+  if (isVaultUrl(blobUrl)) {
+    return Promise.resolve(vaultGetDataUrl(vaultAssetIdFromUrl(blobUrl)));
+  }
   // Try cached Blob first (fast path)
   let blob = blobStore.get(blobUrl);
 

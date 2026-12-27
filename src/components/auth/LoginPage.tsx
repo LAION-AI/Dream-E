@@ -23,9 +23,16 @@
 
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { BookOpen, Mail, Lock, AlertCircle } from 'lucide-react';
+import { BookOpen, Mail, Lock, AlertCircle, Server, CheckCircle2, Loader2 } from 'lucide-react';
 import { useAuthStore } from '@stores/useAuthStore';
 import * as authService from '@services/authService';
+import {
+  isNativeApp,
+  getServerUrl,
+  setServerUrl,
+  getLastRoute,
+  testServerConnection,
+} from '@services/nativeBridge';
 import GoogleSignInButton from './GoogleSignInButton';
 
 // =============================================================================
@@ -37,12 +44,27 @@ export default function LoginPage() {
   const { setAuth } = useAuthStore();
 
   // Form state
+  const nativeMode = isNativeApp();
+  const [serverInput, setServerInput] = useState(() => getServerUrl());
+  const [showServerField, setShowServerField] = useState(() => nativeMode || !!getServerUrl());
+  const [connStatus, setConnStatus] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testingConn, setTestingConn] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
   // UI state
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+
+  async function handleTestServer() {
+    setTestingConn(true);
+    setConnStatus(null);
+    const cleaned = setServerUrl(serverInput);
+    setServerInput(cleaned);
+    const res = await testServerConnection(cleaned);
+    setConnStatus({ ok: res.ok, message: res.message });
+    setTestingConn(false);
+  }
 
   /**
    * HANDLE FORM SUBMIT
@@ -65,17 +87,28 @@ export default function LoginPage() {
       return;
     }
 
+    // Persist server URL if provided (required in native Android APK)
+    if (showServerField || nativeMode) {
+      const cleaned = setServerUrl(serverInput);
+      setServerInput(cleaned);
+      if (nativeMode && !cleaned) {
+        setError('Please enter your Dream-E Server Address (e.g. http://IP:8895 or https://...)');
+        return;
+      }
+    }
+
     setIsLoading(true);
 
     try {
       const result = await authService.login(email, password);
 
       // Update the auth store with the returned user and token.
-      // This triggers AuthGuard to let the user through.
       setAuth(result.user, result.accessToken);
+      authService.startProactiveRefresh();
 
-      // Navigate to the main app
-      navigate('/');
+      // Resume last route if one exists, otherwise Start Menu
+      const resume = getLastRoute();
+      navigate(resume && resume !== '/' ? resume : '/', { replace: true });
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Login failed. Please try again.'
@@ -134,6 +167,60 @@ export default function LoginPage() {
 
           {/* ==================== LOGIN FORM ==================== */}
           <form onSubmit={handleSubmit} className="space-y-5">
+            {/* Server Address (always shown in Android APK; toggleable on web) */}
+            {showServerField ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="login-server"
+                    className="block text-sm font-medium text-editor-text"
+                  >
+                    Server Address (IP:Port or URL)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleTestServer}
+                    disabled={testingConn}
+                    className="text-xs text-purple-400 hover:text-purple-300 flex items-center gap-1"
+                  >
+                    {testingConn ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                    Test Connection
+                  </button>
+                </div>
+                <div className="relative">
+                  <Server className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-editor-muted" />
+                  <input
+                    id="login-server"
+                    type="text"
+                    inputMode="url"
+                    value={serverInput}
+                    onChange={(e) => { setServerInput(e.target.value); setConnStatus(null); }}
+                    placeholder="http://203.0.113.10:8895"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    className="w-full pl-10 pr-3 py-2.5 bg-editor-bg border border-editor-border rounded-lg text-sm text-editor-text placeholder-editor-muted focus:outline-none focus:border-editor-accent focus:ring-1 focus:ring-editor-accent transition-colors font-mono"
+                  />
+                </div>
+                {connStatus && (
+                  <p className={`text-xs flex items-center gap-1 ${connStatus.ok ? 'text-emerald-400' : 'text-red-400'}`}>
+                    {connStatus.ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}
+                    {connStatus.message}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="flex justify-end -mb-2">
+                <button
+                  type="button"
+                  onClick={() => setShowServerField(true)}
+                  className="text-xs text-editor-muted hover:text-purple-300 flex items-center gap-1"
+                >
+                  <Server className="w-3 h-3" />
+                  Connect to custom server
+                </button>
+              </div>
+            )}
+
             {/* Email field */}
             <div>
               <label

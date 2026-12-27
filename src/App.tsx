@@ -31,8 +31,10 @@
  * =============================================================================
  */
 
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import React, { Suspense, lazy } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import React, { Suspense, lazy, useEffect, useRef } from 'react';
+import { useAuthStore } from '@stores/useAuthStore';
+import { isNativeApp, saveLastRoute, getLastRoute } from '@services/nativeBridge';
 
 // Register the bunny scene injector on window (dev utility)
 import '@/utils/injectBunnyScene';
@@ -212,10 +214,56 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
+/**
+ * STATEFUL ROUTE PERSISTENCE & RESUME
+ * Persists the user's current route on every navigation, and on cold app launch
+ * automatically restores the exact last screen (e.g. active Frank scene) so
+ * closing & reopening the Android APK returns straight to where you left off.
+ */
+function RoutePersistence() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const isLoading = useAuthStore((s) => s.isLoading);
+  const didResumeRef = useRef(false);
+
+  // Resume exact last route once on cold startup when authenticated at "/"
+  useEffect(() => {
+    if (didResumeRef.current || isLoading || !isAuthenticated) return;
+    didResumeRef.current = true;
+    const isInitialHome = location.pathname === '/' || location.pathname === '/index.html';
+    if (isInitialHome) {
+      const saved = getLastRoute();
+      if (saved && saved !== '/' && !saved.startsWith('/login')) {
+        navigate(saved, { replace: true });
+      }
+    }
+  }, [isAuthenticated, isLoading, location.pathname, navigate]);
+
+  // Persist current screen whenever user navigates while logged in
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const full = `${location.pathname}${location.search}`;
+    if (
+      location.pathname === '/index.html' ||
+      location.pathname.startsWith('/login') ||
+      location.pathname.startsWith('/register')
+    ) {
+      return;
+    }
+    // Wait until initial resume check has run so "/" doesn't overwrite a saved play route
+    if (!didResumeRef.current && isNativeApp()) return;
+    saveLastRoute(full);
+  }, [isAuthenticated, location.pathname, location.search]);
+
+  return null;
+}
+
 function App() {
   return (
     <AppErrorBoundary>
     <BrowserRouter>
+      <RoutePersistence />
       {/**
        * SUSPENSE
        * Handles the loading state for lazy-loaded components.

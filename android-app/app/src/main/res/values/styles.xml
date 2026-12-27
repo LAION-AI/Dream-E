@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.DreamE" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">#0D0F14</item>
+        <item name="android:statusBarColor">#0D0F14</item>
+        <item name="android:navigationBarColor">#0D0F14</item>
+        <item name="android:colorBackground">#0D0F14</item>
+        <item name="colorPrimary">#6366F1</item>
+        <item name="colorPrimaryDark">#0D0F14</item>
+        <item name="colorAccent">#A855F7</item>
+    </style>
+</resources>

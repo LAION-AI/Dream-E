@@ -32,6 +32,7 @@ import { initializeDatabase } from '@db/database';
 // Authentication store and service for session restoration
 import { useAuthStore } from '@stores/useAuthStore';
 import * as authService from '@services/authService';
+import { loadNativeAuth, clearNativeAuth } from '@services/nativeBridge';
 
 // Performance diagnostics — exposes window.__perfDiag for console debugging
 import './utils/performanceDiagnostics';
@@ -78,37 +79,42 @@ function debugLog(message: string, data?: unknown): void {
  */
 async function restoreAuthSession(): Promise<void> {
   const authStore = useAuthStore.getState();
+  const persistedNative = loadNativeAuth();
+  const storedUser = authStore.user || persistedNative?.user || null;
 
-  // No user in localStorage -- nothing to restore
-  if (!authStore.user) {
+  if (!storedUser) {
     debugLog('No stored user found, skipping auth restore');
     return;
   }
 
-  debugLog('Found stored user, attempting token refresh...', authStore.user.email);
-
-  // Signal that auth is being checked (AuthGuard will show spinner)
+  debugLog('Found stored user, restoring session...', storedUser.email);
   authStore.setLoading(true);
 
   try {
-    const token = await authService.refreshToken();
+    const outcome = await authService.refreshTokenDetailed();
 
-    if (token) {
-      // Token refresh succeeded -- user is authenticated
-      authStore.setAuth(authStore.user!, token);
-      // Start proactive refresh timer so the token stays fresh during
-      // long creative sessions (refreshes every 12h and on tab focus)
+    if (outcome.status === 'ok') {
+      authStore.setAuth(storedUser, outcome.accessToken);
       authService.startProactiveRefresh();
-      debugLog('Auth session restored successfully');
+      debugLog('Auth session restored and refreshed');
+    } else if (outcome.status === 'offline' && persistedNative?.accessToken) {
+      // Offline-first! Keep the user signed in with their cached session so
+      // local projects, private vault images, and 24kHz MP3 voiceovers work offline.
+      authStore.setAuth(storedUser, persistedNative.accessToken);
+      authService.startProactiveRefresh();
+      debugLog('Server offline — restored cached offline session');
     } else {
-      // Refresh failed -- session expired, user needs to log in again
+      clearNativeAuth();
       authStore.logout();
-      debugLog('Token refresh returned null, session cleared');
+      debugLog('Session expired/revoked — logged out');
     }
   } catch (err) {
-    // Network error or server unreachable -- clear auth state
-    authStore.logout();
-    debugLog('Auth restore failed:', err);
+    if (persistedNative?.accessToken) {
+      authStore.setAuth(storedUser, persistedNative.accessToken);
+    } else {
+      authStore.logout();
+    }
+    debugLog('Auth restore error:', err);
   }
 }
 

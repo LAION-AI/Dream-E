@@ -20,6 +20,7 @@ import { useImageGenStore } from '@/stores/useImageGenStore';
 import { blobUrlToBase64, registerBlob } from '@/utils/blobCache';
 import { ensureAssetBlobUrl } from '@/db/projectsDB';
 import { authFetch } from '@services/authService';
+import { resolveApiUrl, isVaultUrl, vaultAssetIdFromUrl, vaultGetDataUrl } from '@services/nativeBridge';
 import type { Project, Entity } from '@/types';
 import type { GameSession } from '@/types';
 
@@ -457,7 +458,7 @@ async function searchAndAssignMusic(
 
   try {
     // Step 1: Search the BM25 server
-    const searchRes = await fetch(`${MUSIC_API_BASE}/search`, {
+    const searchRes = await fetch(resolveApiUrl(`${MUSIC_API_BASE}/search`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -486,7 +487,7 @@ async function searchAndAssignMusic(
     onStatus({ phase: 'searching_music', detail: `Found: "${topResult.title}" — downloading...` });
 
     // Step 2: Get track metadata (includes audio URL)
-    const trackRes = await fetch(`${MUSIC_API_BASE}/track/${rowId}`);
+    const trackRes = await fetch(resolveApiUrl(`${MUSIC_API_BASE}/track/${rowId}`));
     if (!trackRes.ok) {
       console.warn('[OpenWorld] Track metadata fetch failed:', trackRes.status);
       return undefined;
@@ -505,7 +506,7 @@ async function searchAndAssignMusic(
     // binary data in native blob storage (outside V8 heap) by creating a
     // blob URL directly. The blobCache's registerBlob() ensures that
     // rehydrateForSave() can convert it back to base64 when saving to IndexedDB.
-    const audioRes = await fetch(audioUrl);
+    const audioRes = await fetch(resolveApiUrl(audioUrl));
     if (!audioRes.ok) {
       console.warn('[OpenWorld] Audio download failed:', audioRes.status);
       return undefined;
@@ -1083,6 +1084,9 @@ export function generateOpenWorldScene(
         const resolveToDataUrl = async (img: string): Promise<string | null> => {
           if (!img) return null;
           if (img.startsWith('data:image/')) return img;
+          if (isVaultUrl(img)) {
+            return vaultGetDataUrl(vaultAssetIdFromUrl(img));
+          }
           if (img.startsWith('blob:')) {
             let base64 = await blobUrlToBase64(img);
             if (!base64) {
@@ -1091,11 +1095,14 @@ export function generateOpenWorldScene(
             }
             return base64 || null;
           }
-          // Lazy `asset:<id>` reference — resolve via IndexedDB cache first, server fallback second!
+          // Lazy `asset:<id>` reference — resolve via Vault/IndexedDB cache first, server fallback second!
           if (img.startsWith('asset:')) {
-            const blobUrl = await ensureAssetBlobUrl(img, project.id);
-            if (blobUrl) {
-              const base64 = await blobUrlToBase64(blobUrl);
+            const resolvedUrl = await ensureAssetBlobUrl(img, project.id);
+            if (resolvedUrl) {
+              if (isVaultUrl(resolvedUrl)) {
+                return vaultGetDataUrl(vaultAssetIdFromUrl(resolvedUrl));
+              }
+              const base64 = await blobUrlToBase64(resolvedUrl);
               if (base64) return base64;
             }
           }

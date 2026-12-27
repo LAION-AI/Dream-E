@@ -2958,18 +2958,19 @@ export default function AdventureEngine() {
       </div>
 
       {/* ===================================================================== */}
-      {/* LAYOUT A: RESPONSIVE SPLIT-SCREEN (Open World default)                */}
+      {/* LAYOUT A: PORTRAIT-OPTIMIZED MOBILE & SPLIT-SCREEN DESKTOP            */}
+      {/*   - Portrait Mobile (<lg): Tall Cinema Image Card + Cast Strip on top */}
+      {/*     → Readable Story & Choices in middle → Docked Input/Mic at bottom */}
       {/*   - Desktop (lg+): Left = Story + Choices + Input | Right = Scene Art */}
-      {/*   - Mobile (<lg):  Top = Scene Art Banner | Bottom = Story + Input    */}
       {/* ===================================================================== */}
       {openWorldMode && splitScreenMode ? (
-        <div className="relative z-20 h-full w-full pt-14 flex flex-col lg:flex-row overflow-hidden">
-          {/* RIGHT SCREEN ON DESKTOP / TOP BANNER ON MOBILE: Scene Visual Stage */}
-          <div className="order-1 lg:order-2 w-full lg:w-[48%] xl:w-[50%] h-[30vh] sm:h-[34vh] lg:h-full flex-shrink-0 p-2.5 sm:p-4 lg:pl-2 flex flex-col gap-2">
+        <div className="relative z-20 h-[100dvh] w-full pt-14 flex flex-col lg:flex-row overflow-hidden">
+          {/* RIGHT SCREEN ON DESKTOP / TOP CINEMA STAGE ON PORTRAIT MOBILE */}
+          <div className="order-1 lg:order-2 w-full lg:w-[48%] xl:w-[50%] flex-shrink-0 px-2.5 pt-1 pb-1.5 sm:p-4 lg:pl-2 flex flex-col gap-1.5 sm:gap-2">
             <div
               onClick={() => activeSceneImageSrc && setImageLightboxOpen(true)}
-              className="relative flex-1 rounded-2xl overflow-hidden bg-black/60 border border-white/10 shadow-2xl cursor-zoom-in group"
-              title="Click to inspect full-size scene image"
+              className="relative w-full h-[33dvh] min-h-[200px] max-h-[340px] lg:h-auto lg:max-h-none lg:flex-1 rounded-2xl overflow-hidden bg-black/70 border border-white/15 shadow-2xl cursor-zoom-in group"
+              title="Tap to inspect full-size scene image"
             >
               {activeSceneImageSrc ? (
                 <img
@@ -2985,22 +2986,23 @@ export default function AdventureEngine() {
                 </div>
               )}
 
-              {/* Subtle status badge over right screen when generating */}
+              {/* Subtle status badge over cinema image when generating */}
               {owGenerating && (
-                <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-sm border border-purple-400/40 text-[11px] text-purple-200 flex items-center gap-1.5">
+                <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-sm border border-purple-400/40 text-[11px] text-purple-200 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5 animate-spin" />
                   <span>Generating next beat...</span>
                 </div>
               )}
 
-              <div className="absolute bottom-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity px-2 py-1 rounded-md bg-black/70 text-[11px] text-white/80 pointer-events-none">
-                Zoom
+              {/* Subtle zoom pill */}
+              <div className="absolute bottom-2 right-2 opacity-75 lg:opacity-0 group-hover:opacity-100 transition-opacity px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-sm border border-white/10 text-[10px] text-white/85 pointer-events-none">
+                Tap to zoom
               </div>
             </div>
 
-            {/* Quick Entity Portrait Strip under the Right Screen (Desktop) */}
+            {/* Quick Entity Portrait Strip (visible on BOTH Mobile & Desktop for 1-tap Cast & Style Sheets!) */}
             {liveEntities.length > 0 && (
-              <div className="hidden lg:flex items-center gap-2 overflow-x-auto py-1 px-1">
+              <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-0.5 px-0.5 no-scrollbar">
                 {liveEntities.slice(0, 8).map((ent) => (
                   <button
                     key={ent.id}
@@ -3018,23 +3020,23 @@ export default function AdventureEngine() {
                       }]);
                       setShowApprovalOverlay(true);
                     }}
-                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-black/50 hover:bg-black/75 border border-white/10 hover:border-purple-400/50 transition-colors flex-shrink-0"
-                    title={`${ent.name} — Click to view/refine portrait or generate Character Style Sheet`}
+                    className="flex items-center gap-1.5 sm:gap-2 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-xl bg-black/55 hover:bg-black/80 active:scale-[0.98] border border-white/10 hover:border-purple-400/50 transition-all flex-shrink-0"
+                    title={`${ent.name} — Tap to view/refine portrait or Character Style Sheet`}
                   >
                     {ent.referenceImage && !ent.referenceImage.startsWith('asset:') ? (
                       <img
                         src={getBlobUrl(ent.referenceImage)}
                         alt={ent.name}
-                        className="w-7 h-7 rounded-lg object-cover border border-white/20"
+                        className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg object-cover border border-white/20"
                       />
                     ) : (
-                      <div className="w-7 h-7 rounded-lg bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-[10px] text-purple-200 font-bold">
+                      <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-[10px] text-purple-200 font-bold">
                         {ent.name.slice(0, 2).toUpperCase()}
                       </div>
                     )}
                     <div className="text-left">
-                      <p className="text-xs font-medium text-white/90 leading-tight max-w-[110px] truncate">{ent.name}</p>
-                      <p className="text-[10px] text-white/45 leading-tight">
+                      <p className="text-[11px] sm:text-xs font-medium text-white/90 leading-tight max-w-[92px] sm:max-w-[110px] truncate">{ent.name}</p>
+                      <p className="text-[9px] sm:text-[10px] text-white/50 leading-tight">
                         {ent.isPlayerCharacter ? 'PC' : ent.category}
                         {ent.styleSheetImage ? ' · Sheet ✓' : ''}
                       </p>
@@ -3045,8 +3047,8 @@ export default function AdventureEngine() {
             )}
           </div>
 
-          {/* LEFT SCREEN ON DESKTOP / BOTTOM AREA ON MOBILE: Story + Choices + Input */}
-          <div className="order-2 lg:order-1 flex-1 min-h-0 flex flex-col px-2.5 sm:px-4 pb-2.5 sm:pb-4 lg:pt-4 lg:pr-2 gap-2.5 overflow-hidden">
+          {/* LEFT SCREEN ON DESKTOP / LOWER READING + CONTROLS ON PORTRAIT MOBILE */}
+          <div className="order-2 lg:order-1 flex-1 min-h-0 flex flex-col px-2.5 sm:px-4 pb-[max(0.65rem,env(safe-area-inset-bottom))] lg:pt-4 lg:pr-2 gap-2 overflow-hidden">
             {/* Scrollable Story Text & Choices */}
             <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
               {owGenerating ? (
@@ -3101,8 +3103,8 @@ export default function AdventureEngine() {
                   disabled={owGenerating}
                   placeholder={
                     isDreamRoomScene
-                      ? 'Describe or paste your scenario — or tap the mic to speak! Characters, portraits & locations will be created automatically...'
-                      : 'What do you say or do? (or tap the mic to speak)'
+                      ? 'Describe your story or tap mic...'
+                      : 'What do you say or do?'
                   }
                 />
               </div>

@@ -26,8 +26,17 @@ import {
   Loader2,
   KeyRound,
   Sparkles,
+  Smartphone,
+  ShieldCheck,
 } from 'lucide-react';
 import { authFetch } from '@services/authService';
+import {
+  isNativeApp,
+  getServerUrl,
+  setServerUrl,
+  vaultStats,
+  vaultClear,
+} from '@services/nativeBridge';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 
 interface AntigravityModel {
@@ -84,6 +93,16 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const [defaultImageStyle, setDefaultImageStyle] = useState('');
   const [openrouterKeyInput, setOpenrouterKeyInput] = useState('');
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
+  const [serverAddrInput, setServerAddrInput] = useState(() => getServerUrl());
+  const [nativeVaultInfo, setNativeVaultInfo] = useState<{ count: number; totalBytes: number } | null>(null);
+  const nativeMode = isNativeApp();
+
+  useEffect(() => {
+    if (isOpen && nativeMode) {
+      setNativeVaultInfo(vaultStats());
+      setServerAddrInput(getServerUrl());
+    }
+  }, [isOpen, nativeMode]);
 
   // Client-side TTS toggle
   const ttsEnabled = useImageGenStore((s) => s.tts.enabled);
@@ -226,6 +245,58 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
               <div className="p-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs">
                 {saveMsg}
               </div>
+            )}
+
+            {/* Mobile App Server & Private Offline Vault Info */}
+            {nativeMode && (
+              <section className="p-3.5 rounded-xl bg-indigo-950/35 border border-indigo-500/35 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Smartphone size={16} className="text-indigo-300" />
+                    <h3 className="text-sm font-semibold text-white">Android App &amp; Private Offline Vault</h3>
+                  </div>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-900/50 text-emerald-300 border border-emerald-700/50">
+                    <ShieldCheck size={11} />
+                    Hidden from Gallery
+                  </span>
+                </div>
+                <p className="text-xs text-gray-300">
+                  {nativeVaultInfo
+                    ? `${nativeVaultInfo.count} compressed private media file(s) stored locally (${(nativeVaultInfo.totalBytes / 1048576).toFixed(1)} MB) inside app-private vault.`
+                    : 'Private app-only storage active.'}
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={serverAddrInput}
+                    onChange={(e) => setServerAddrInput(e.target.value)}
+                    placeholder="http://203.0.113.10:8895"
+                    className="flex-1 bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleaned = setServerUrl(serverAddrInput);
+                      setServerAddrInput(cleaned);
+                      setSaveMsg(`Server address updated to ${cleaned || '(default)'}.`);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-xs font-medium"
+                  >
+                    Update Server
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      vaultClear();
+                      setNativeVaultInfo(vaultStats());
+                      setSaveMsg('Private offline vault cleared. Assets will re-cache on demand.');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-gray-300 text-xs"
+                  >
+                    Clear Vault
+                  </button>
+                </div>
+              </section>
             )}
 
             {/* Antigravity Subscription Banner */}

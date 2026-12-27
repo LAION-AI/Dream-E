@@ -36,12 +36,20 @@ import type {
 } from '@/types';
 import { createDefaultSettings, createDefaultProjectInfo } from '@/types/project';
 import { generateId } from '@/utils/idGenerator';
-import { rehydrateForSave, registerBlob } from '@/utils/blobCache';
+import { rehydrateForSave, registerBlob, getBlobUrl } from '@/utils/blobCache';
 import {
   syncProjectToServer,
   deleteProjectFromServer,
   loadProjectFromServer,
 } from '@/services/syncService';
+import {
+  isNativeApp,
+  isVaultUrl,
+  vaultAssetIdFromUrl,
+  vaultHas,
+  vaultPutBlob,
+  vaultUrl,
+} from '@/services/nativeBridge';
 
 // =============================================================================
 // ASSET FIELD DEFINITIONS
@@ -122,6 +130,7 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
       const val = data[field];
       if (typeof val !== 'string') continue;
       if (val.startsWith('asset:')) { skippedAssetRef++; continue; }
+      if (isVaultUrl(val)) { data[field] = `asset:${vaultAssetIdFromUrl(val)}`; skippedAssetRef++; continue; }
       // Blob URLs are short (~63 chars) but ARE real assets that need extraction.
       // Data URLs are long (100KB+). Static paths like "/dreamroom.jpg" are neither.
       if (val.startsWith('blob:') || (val.startsWith('data:') && val.length > 200)) {
@@ -146,13 +155,14 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
           size: blob.size,
           createdAt: Date.now(),
         });
+        if (isNativeApp()) await vaultPutBlob(assetId, blob);
         data[field] = `asset:${assetId}`;
         extracted++;
       } else {
-        // Fallback: if this asset is already persisted in IndexedDB, preserve its asset: reference
+        // Fallback: if this asset is already persisted in IndexedDB or native Vault, preserve its asset: reference
         // instead of leaving a dead blob: URL that would get wiped on server sync!
         const existingRec = await db.assets.get(assetId);
-        if (existingRec) {
+        if (existingRec || (isNativeApp() && vaultHas(assetId))) {
           data[field] = `asset:${assetId}`;
           skippedAssetRef++;
         } else {
@@ -172,6 +182,7 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
       const val = data[field];
       if (typeof val !== 'string') continue;
       if (val.startsWith('asset:')) { skippedAssetRef++; continue; }
+      if (isVaultUrl(val)) { data[field] = `asset:${vaultAssetIdFromUrl(val)}`; skippedAssetRef++; continue; }
       if (val.startsWith('blob:') || (val.startsWith('data:') && val.length > 200)) {
         // valid asset
         if (val.startsWith('blob:')) blobCount++;
@@ -194,11 +205,18 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
           size: blob.size,
           createdAt: Date.now(),
         });
+        if (isNativeApp()) await vaultPutBlob(assetId, blob);
         data[field] = `asset:${assetId}`;
         extracted++;
       } else {
-        failedResolves++;
-        console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve blob for cowrite ${node.id}.${field} (${val.substring(0, 60)}...)`);
+        const existingRec = await db.assets.get(assetId);
+        if (existingRec || (isNativeApp() && vaultHas(assetId))) {
+          data[field] = `asset:${assetId}`;
+          skippedAssetRef++;
+        } else {
+          failedResolves++;
+          console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve blob for cowrite ${node.id}.${field} (${val.substring(0, 60)}...)`);
+        }
       }
     }
   }
@@ -210,6 +228,7 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
       const val = e[field];
       if (typeof val !== 'string') continue;
       if (val.startsWith('asset:')) { skippedAssetRef++; continue; }
+      if (isVaultUrl(val)) { e[field] = `asset:${vaultAssetIdFromUrl(val)}`; skippedAssetRef++; continue; }
       // Blob URLs are short (~63 chars) but ARE real assets that need extraction.
       if (val.startsWith('blob:') || (val.startsWith('data:') && val.length > 200)) {
         // valid asset — continue to extraction below
@@ -233,12 +252,13 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
           size: blob.size,
           createdAt: Date.now(),
         });
+        if (isNativeApp()) await vaultPutBlob(assetId, blob);
         e[field] = `asset:${assetId}`;
         extracted++;
       } else {
-        // Fallback: preserve existing IndexedDB asset reference so entity portraits/style sheets are NEVER lost!
+        // Fallback: preserve existing IndexedDB or native Vault asset reference so entity portraits/style sheets are NEVER lost!
         const existingRec = await db.assets.get(assetId);
-        if (existingRec) {
+        if (existingRec || (isNativeApp() && vaultHas(assetId))) {
           e[field] = `asset:${assetId}`;
           skippedAssetRef++;
         } else {
@@ -251,7 +271,10 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
 
   // Cover image on project info
   // Blob URLs are short (~63 chars) but ARE real assets that need extraction.
-  if (project.info.coverImage &&
+  if (project.info.coverImage && isVaultUrl(project.info.coverImage)) {
+    project.info.coverImage = `asset:${vaultAssetIdFromUrl(project.info.coverImage)}`;
+    skippedAssetRef++;
+  } else if (project.info.coverImage &&
       !project.info.coverImage.startsWith('asset:') &&
       (project.info.coverImage.startsWith('blob:') || (project.info.coverImage.startsWith('data:') && project.info.coverImage.length > 200))) {
     const assetId = `${projectId}_coverImage`;
@@ -267,11 +290,18 @@ async function extractAndSaveAssets(project: Project, projectId: string): Promis
         size: blob.size,
         createdAt: Date.now(),
       });
+      if (isNativeApp()) await vaultPutBlob(assetId, blob);
       project.info.coverImage = `asset:${assetId}`;
       extracted++;
     } else {
-      failedResolves++;
-      console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve cover image blob`);
+      const existingRec = await db.assets.get(assetId);
+      if (existingRec || (isNativeApp() && vaultHas(assetId))) {
+        project.info.coverImage = `asset:${assetId}`;
+        skippedAssetRef++;
+      } else {
+        failedResolves++;
+        console.warn(`[ProjectsDB] extractAndSaveAssets: FAILED to resolve cover image blob`);
+      }
     }
   }
 
@@ -351,6 +381,14 @@ export async function ensureAssetBlobUrl(
   const cached = resolvedAssetUrlCache.get(assetId);
   if (cached) return cached;
 
+  // Inside the Android APK: serve directly from app-private compressed `.dme` Vault!
+  // Invisible to Android Photo Gallery & File Explorers, 0 JS RAM, instant offline load!
+  if (isNativeApp() && vaultHas(assetId)) {
+    const vUrl = vaultUrl(assetId);
+    resolvedAssetUrlCache.set(assetId, vUrl);
+    return vUrl;
+  }
+
   const inflight = inFlightAssetResolves.get(assetId);
   if (inflight) return inflight;
 
@@ -374,6 +412,15 @@ export async function ensureAssetBlobUrl(
       }
 
       if (blob) {
+        // Inside Android APK: persist into private compressed `.dme` Vault and return native vault URL!
+        if (isNativeApp()) {
+          const saved = await vaultPutBlob(assetId, blob);
+          if (saved) {
+            const vUrl = vaultUrl(assetId);
+            resolvedAssetUrlCache.set(assetId, vUrl);
+            return vUrl;
+          }
+        }
         const blobUrl = URL.createObjectURL(blob);
         registerBlob(blobUrl, blob);
         resolvedAssetUrlCache.set(assetId, blobUrl);
@@ -496,6 +543,14 @@ async function resolveOneAsset(
     return true;
   }
 
+  // Inside Android APK: check app-private `.dme` Vault first (instant offline hit!)
+  if (isNativeApp() && vaultHas(assetId)) {
+    const vUrl = vaultUrl(assetId);
+    resolvedAssetUrlCache.set(assetId, vUrl);
+    target[field] = vUrl;
+    return true;
+  }
+
   // 1. Try IndexedDB first (fast, local)
   let blob: Blob | undefined;
   const record = await db.assets.get(assetId);
@@ -514,8 +569,17 @@ async function resolveOneAsset(
     }
   }
 
-  // 3. Create blob URL and register
+  // 3. Inside Android APK: persist to private compressed `.dme` Vault and return native URL
   if (blob) {
+    if (isNativeApp()) {
+      const saved = await vaultPutBlob(assetId, blob);
+      if (saved) {
+        const vUrl = vaultUrl(assetId);
+        resolvedAssetUrlCache.set(assetId, vUrl);
+        target[field] = vUrl;
+        return true;
+      }
+    }
     const blobUrl = URL.createObjectURL(blob);
     registerBlob(blobUrl, blob);
     resolvedAssetUrlCache.set(assetId, blobUrl);

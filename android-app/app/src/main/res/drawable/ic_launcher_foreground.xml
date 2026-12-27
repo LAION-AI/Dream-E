@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Glowing stylized crescent & spark emblem for Dream-E -->
+    <path
+        android:fillColor="#818CF8"
+        android:pathData="M58,28 C44,28 33,39 33,54 C33,69 44,80 58,80 C66,80 73,76 77,70 C73,72 69,73 65,73 C53,73 44,64 44,54 C44,44 53,35 65,35 C69,35 73,36 77,38 C73,32 66,28 58,28 Z" />
+    <path
+        android:fillColor="#C084FC"
+        android:pathData="M69,41 L71.5,47.5 L78,50 L71.5,52.5 L69,59 L66.5,52.5 L60,50 L66.5,47.5 Z" />
+    <path
+        android:fillColor="#F472B6"
+        android:pathData="M56,57 L57.4,60.6 L61,62 L57.4,63.4 L56,67 L54.6,63.4 L51,62 L54.6,60.6 Z" />
+</vector>

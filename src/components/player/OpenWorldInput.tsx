@@ -274,11 +274,11 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
             onKeyDown={handleKeyDown}
             disabled={disabled}
             placeholder={placeholder || 'What do you want to do? (Shift+Enter for new line)'}
-            className="flex-1 bg-transparent text-white/90 text-sm placeholder-white/30 resize-none outline-none min-h-[40px] max-h-[120px] py-1.5 px-2"
+            className={`flex-1 bg-transparent text-white/90 text-sm placeholder-white/35 resize-none outline-none min-h-[38px] max-h-[120px] py-2 px-2 leading-snug ${text.length > 0 ? 'overflow-y-auto' : 'overflow-y-hidden'}`}
             rows={1}
             style={{
-              height: 'auto',
-              minHeight: '40px',
+              height: '38px',
+              minHeight: '38px',
             }}
             onInput={(e) => {
               const target = e.target as HTMLTextAreaElement;

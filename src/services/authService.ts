@@ -29,6 +29,13 @@
  */
 
 import { useAuthStore, type AuthUser } from '@stores/useAuthStore';
+import {
+  resolveApiUrl,
+  saveNativeAuth,
+  loadNativeAuth,
+  clearNativeAuth,
+  clearLastRoute,
+} from '@services/nativeBridge';
 
 // =============================================================================
 // CONSTANTS
@@ -62,6 +69,7 @@ interface ApiResult {
 interface AuthResponse {
   user: AuthUser;
   accessToken: string;
+  refreshToken?: string;
 }
 
 // =============================================================================
@@ -87,7 +95,7 @@ export async function register(
   password: string,
   displayName: string
 ): Promise<ApiResult> {
-  const response = await fetch(`${API_BASE}/auth/register`, {
+  const response = await fetch(resolveApiUrl(`${API_BASE}/auth/register`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password, displayName }),
@@ -118,11 +126,9 @@ export async function login(
   email: string,
   password: string
 ): Promise<AuthResponse> {
-  const response = await fetch(`${API_BASE}/auth/login`, {
+  const response = await fetch(resolveApiUrl(`${API_BASE}/auth/login`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    // credentials: 'include' ensures the browser sends and accepts cookies
-    // (needed for the httpOnly refresh token cookie)
     credentials: 'include',
     body: JSON.stringify({ email, password }),
   });
@@ -130,7 +136,17 @@ export async function login(
   const data = await response.json();
 
   if (!response.ok) {
-    throw new Error(data.message || 'Login failed');
+    throw new Error(data.error || data.message || 'Login failed');
+  }
+
+  // Persist credentials & refresh token in native Android storage / localStorage
+  // so the user logs in once and stays signed in across app restarts and offline sessions!
+  if (data.user && data.accessToken) {
+    saveNativeAuth({
+      user: data.user,
+      accessToken: data.accessToken,
+      refreshToken: data.refreshToken,
+    });
   }
 
   return data;
@@ -154,7 +170,7 @@ export async function login(
  * @throws Error if the token is invalid or Google auth fails
  */
 export async function loginWithGoogle(idToken: string): Promise<AuthResponse> {
-  const response = await fetch(`${API_BASE}/auth/google`, {
+  const response = await fetch(resolveApiUrl(`${API_BASE}/auth/google`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
@@ -164,7 +180,15 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponse> {
   const data = await response.json();
 
   if (!response.ok) {
-    throw new Error(data.message || 'Google sign-in failed');
+    throw new Error(data.error || data.message || 'Google sign-in failed');
+  }
+
+  if (data.user && data.accessToken) {
+    saveNativeAuth({
+      user: data.user,
+      accessToken: data.accessToken,
+      refreshToken: data.refreshToken,
+    });
   }
 
   return data;
@@ -184,25 +208,52 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponse> {
  *
  * @returns The new access token, or null if refresh failed
  */
-export async function refreshToken(): Promise<string | null> {
+export type RefreshOutcome =
+  | { status: 'ok'; accessToken: string }
+  | { status: 'unauthorized' }
+  | { status: 'offline' };
+
+export async function refreshTokenDetailed(): Promise<RefreshOutcome> {
   try {
-    const response = await fetch(`${API_BASE}/auth/refresh`, {
+    const persisted = loadNativeAuth();
+    const body = persisted?.refreshToken
+      ? JSON.stringify({ refreshToken: persisted.refreshToken })
+      : undefined;
+
+    const response = await fetch(resolveApiUrl(`${API_BASE}/auth/refresh`), {
       method: 'POST',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
       credentials: 'include',
+      body,
     });
 
+    if (response.status === 401 || response.status === 403) {
+      return { status: 'unauthorized' };
+    }
     if (!response.ok) {
-      return null;
+      return { status: 'offline' };
     }
 
     const data = await response.json();
-    return data.accessToken || null;
+    if (data.accessToken) {
+      if (persisted?.user) {
+        saveNativeAuth({
+          user: persisted.user,
+          accessToken: data.accessToken,
+          refreshToken: persisted.refreshToken,
+        });
+      }
+      return { status: 'ok', accessToken: data.accessToken };
+    }
+    return { status: 'unauthorized' };
   } catch {
-    // Network error or server unreachable -- treat as failed refresh.
-    // This is expected during local development when the auth server
-    // isn't running.
-    return null;
+    return { status: 'offline' };
   }
+}
+
+export async function refreshToken(): Promise<string | null> {
+  const res = await refreshTokenDetailed();
+  return res.status === 'ok' ? res.accessToken : null;
 }
 
 // =============================================================================
@@ -273,14 +324,18 @@ async function handleVisibilityChange(): Promise<void> {
  *         client side even if the server is unreachable.
  */
 export async function logout(): Promise<void> {
+  const persisted = loadNativeAuth();
+  clearNativeAuth();
+  clearLastRoute();
   try {
-    await fetch(`${API_BASE}/auth/logout`, {
+    await fetch(resolveApiUrl(`${API_BASE}/auth/logout`), {
       method: 'POST',
+      headers: persisted?.refreshToken ? { 'Content-Type': 'application/json' } : undefined,
       credentials: 'include',
+      body: persisted?.refreshToken ? JSON.stringify({ refreshToken: persisted.refreshToken }) : undefined,
     });
   } catch {
-    // Silently ignore -- we still clear client-side state regardless.
-    // The refresh token will eventually expire on its own.
+    // Silently ignore -- local session is already cleared.
   }
 }
 
@@ -482,8 +537,10 @@ export async function authFetch(
     headers.set('Authorization', `Bearer ${token}`);
   }
 
+  const resolvedUrl = resolveApiUrl(url);
+
   // Make the initial request
-  const response = await fetch(url, {
+  const response = await fetch(resolvedUrl, {
     ...options,
     headers,
     credentials: 'include',
@@ -508,7 +565,7 @@ export async function authFetch(
       // Retry the original request with the new token
       const retryHeaders = new Headers(options.headers);
       retryHeaders.set('Authorization', `Bearer ${newToken}`);
-      return fetch(url, { ...options, headers: retryHeaders, credentials: 'include' });
+      return fetch(resolvedUrl, { ...options, headers: retryHeaders, credentials: 'include' });
     } catch {
       // Refresh failed -- clear auth state, let React handle redirect.
       // NO hard reload (window.location.href) — that kills blob URLs and causes data loss.
@@ -531,7 +588,7 @@ export async function authFetch(
       // Retry the original request with the new token
       const retryHeaders = new Headers(options.headers);
       retryHeaders.set('Authorization', `Bearer ${newToken}`);
-      return fetch(url, { ...options, headers: retryHeaders, credentials: 'include' });
+      return fetch(resolvedUrl, { ...options, headers: retryHeaders, credentials: 'include' });
     } else {
       // Refresh failed -- session expired. Clear auth state only.
       // NO hard reload — React AuthGuard handles the redirect to /login.
