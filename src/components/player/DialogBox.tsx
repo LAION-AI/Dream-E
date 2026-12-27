@@ -35,7 +35,8 @@ interface DialogBoxProps {
   text: string;
   onComplete?: () => void;
   textSpeed?: number; // Characters per second (0 = instant)
-  maxHeight?: number; // Max height in px — overflows become scrollable
+  maxHeight?: number; // Max height in px — overflows become scrollable when inlineScroll=true
+  inlineScroll?: boolean; // When false, expands naturally inside parent scroll container (fixes mobile touch scrolling!)
   editable?: boolean; // When true, renders a textarea for inline editing
   onTextChange?: (newText: string) => void; // Called on every edit
   ttsState?: TTSState;         // Current TTS playback state
@@ -51,6 +52,7 @@ export default function DialogBox({
   onComplete,
   textSpeed = 30,
   maxHeight,
+  inlineScroll = true,
   editable = false,
   onTextChange,
   ttsState = 'idle',
@@ -60,6 +62,9 @@ export default function DialogBox({
   const [displayedText, setDisplayedText] = useState('');
   const [isComplete, setIsComplete] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const wasTouchDragRef = useRef(false);
 
   // Use ref for onComplete to avoid re-triggering the effect when callback changes
   const onCompleteRef = useRef(onComplete);
@@ -95,14 +100,23 @@ export default function DialogBox({
     const delay = 1000 / textSpeed;
     let currentIndex = 0;
 
+    // Clear any previous timer before starting a fresh typewriter run
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+
     // Start typewriter
-    const interval = setInterval(() => {
+    intervalRef.current = setInterval(() => {
       if (currentIndex < text.length) {
         setDisplayedText(text.slice(0, currentIndex + 1));
         currentIndex++;
       } else {
         // Complete
-        clearInterval(interval);
+        if (intervalRef.current) {
+          clearInterval(intervalRef.current);
+          intervalRef.current = null;
+        }
         setIsComplete(true);
         onCompleteRef.current?.();
       }
@@ -110,23 +124,51 @@ export default function DialogBox({
 
     // Cleanup - reset lastTextRef so React StrictMode double-invoke works correctly
     return () => {
-      clearInterval(interval);
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
       lastTextRef.current = null;
     };
   }, [text, textSpeed]);
 
-  // Auto-scroll to bottom as text grows during typewriter
+  // Auto-scroll to bottom as text grows during typewriter (only in inlineScroll mode,
+  // and only if the user hasn't scrolled up to read earlier lines)
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    if (!inlineScroll || !scrollRef.current) return;
+    const el = scrollRef.current;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    if (nearBottom) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [displayedText]);
+  }, [displayedText, inlineScroll]);
+
+  const handleTouchStart = useCallback((e: React.TouchEvent) => {
+    touchStartYRef.current = e.touches[0]?.clientY ?? null;
+    wasTouchDragRef.current = false;
+  }, []);
+
+  const handleTouchMove = useCallback((e: React.TouchEvent) => {
+    if (touchStartYRef.current === null) return;
+    const curY = e.touches[0]?.clientY ?? touchStartYRef.current;
+    if (Math.abs(curY - touchStartYRef.current) > 10) {
+      wasTouchDragRef.current = true;
+    }
+  }, []);
 
   /**
-   * Skip animation on click
+   * Skip animation on tap/click (ignoring touch scroll drags)
    */
   const handleClick = useCallback(() => {
+    if (wasTouchDragRef.current) {
+      wasTouchDragRef.current = false;
+      return;
+    }
     if (!isComplete) {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
       setDisplayedText(text);
       setIsComplete(true);
       onComplete?.();
@@ -176,17 +218,19 @@ export default function DialogBox({
 
   return (
     <div
-      className={`player-box p-6 flex flex-col ${editable ? 'cursor-text' : 'cursor-pointer'}`}
+      className={`player-box p-4 sm:p-6 flex flex-col ${editable ? 'cursor-text' : !isComplete ? 'cursor-pointer' : ''}`}
       onClick={editable ? undefined : handleClick}
-      role={editable ? undefined : 'button'}
-      aria-label={editable ? 'Editing scene text' : isComplete ? 'Text complete' : 'Click to skip animation'}
-      style={{ maxHeight: maxHeight ? `${maxHeight}px` : undefined }}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      role={editable ? undefined : 'region'}
+      aria-label={editable ? 'Editing scene text' : isComplete ? 'Story text' : 'Tap to reveal full text'}
+      style={{ maxHeight: inlineScroll && maxHeight ? `${maxHeight}px` : undefined }}
     >
       {/* Speaker name — fixed at top */}
       {speakerName && (
-        <div className="mb-3 flex-shrink-0">
+        <div className="mb-2.5 sm:mb-3 flex-shrink-0">
           <span
-            className="text-sm font-bold px-3 py-1 rounded"
+            className="text-xs sm:text-sm font-bold px-3 py-1 rounded"
             style={{
               backgroundColor: 'var(--player-primary)',
               color: 'var(--player-text)',
@@ -197,16 +241,15 @@ export default function DialogBox({
         </div>
       )}
 
-      {/* Story text — scrollable when exceeding max height */}
+      {/* Story text — naturally expanding when inlineScroll=false so parent container handles touch scroll cleanly */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto min-h-[4em] scrollbar-thin"
-        style={{ overscrollBehavior: 'contain' }}
-        onClick={(e) => e.stopPropagation()}
+        className={inlineScroll ? 'flex-1 overflow-y-auto min-h-[4em] scrollbar-thin touch-pan-y' : 'min-h-[3em]'}
+        style={inlineScroll ? { WebkitOverflowScrolling: 'touch' } : undefined}
       >
         {editable ? (
           <textarea
-            className="w-full h-full text-lg leading-relaxed bg-transparent border-none outline-none resize-none scrollbar-thin"
+            className="w-full h-full text-base sm:text-lg leading-relaxed bg-transparent border-none outline-none resize-none scrollbar-thin"
             style={{
               color: 'var(--player-text)',
               fontFamily: 'var(--player-font-body, inherit)',
@@ -218,12 +261,11 @@ export default function DialogBox({
           />
         ) : (
           <div
-            className="text-lg leading-relaxed whitespace-pre-wrap"
+            className="text-base sm:text-lg leading-relaxed whitespace-pre-wrap break-words"
             style={{
               color: 'var(--player-text)',
               fontFamily: 'var(--player-font-body, inherit)',
             }}
-            onClick={handleClick}
           >
             {displayedText}
             {/* Typewriter cursor */}
@@ -234,10 +276,10 @@ export default function DialogBox({
         )}
       </div>
 
-      {/* Prompt when complete — fixed at bottom */}
+      {/* Prompt / TTS bar at bottom */}
       {speakerName && (
-        <div className="flex items-center justify-between mt-4 text-sm flex-shrink-0" style={{ color: 'var(--player-text-muted)' }}>
-          <span>What's your move?</span>
+        <div className="flex items-center justify-between mt-3 sm:mt-4 text-xs sm:text-sm flex-shrink-0" style={{ color: 'var(--player-text-muted)' }}>
+          <span>{isComplete ? "What's your move?" : 'Tap text to show all'}</span>
           {renderTTSButton()}
         </div>
       )}

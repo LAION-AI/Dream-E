@@ -60,7 +60,7 @@ import type { StoryRootNode, PlotNode, CharacterNode, ActNode, CoWriteSceneNode,
 /** Set of co-write node types that support the "Photo Story from here" action */
 const PHOTO_STORY_NODE_TYPES = new Set(['storyRoot', 'plot', 'act', 'cowriteScene', 'shot']);
 
-export default function Inspector() {
+export default function Inspector({ onClose }: { onClose?: () => void } = {}) {
   // Use targeted selectors to avoid re-rendering on unrelated store changes
   const selectedNodeId = useProjectStore(s => s.selectedNodeId);
   const selectedEdgeId = useProjectStore(s => s.selectedEdgeId);
@@ -233,6 +233,10 @@ export default function Inspector() {
    * Close the inspector by deselecting whatever is selected.
    */
   const handleClose = () => {
+    if (onClose) {
+      onClose();
+      return;
+    }
     if (selectedNodeId) {
       selectNode(null);
     } else if (selectedEdgeId) {
@@ -244,13 +248,12 @@ export default function Inspector() {
 
   /**
    * Width classes:
-   * - In co-write mode, use a wider panel (40vw) because story-building
-   *   fields benefit from more horizontal space.
-   * - In normal editor mode, use the standard inspector width (25vw).
+   * - Mobile (<lg): clean slide-over drawer so it never crushes the scene graph
+   * - Desktop (lg+): standard 25vw (or 40vw in co-write mode) right sidebar
    */
   const widthClasses = isCowriteMode
-    ? 'w-[40vw] min-w-[420px] max-w-[800px]'
-    : 'w-inspector min-w-[380px] max-w-[600px]';
+    ? 'fixed inset-0 z-50 w-full sm:w-[420px] sm:left-auto lg:static lg:z-auto lg:w-[40vw] lg:min-w-[420px] lg:max-w-[800px]'
+    : 'fixed inset-0 z-50 w-full sm:w-[400px] sm:left-auto lg:static lg:z-auto lg:w-inspector lg:min-w-[380px] lg:max-w-[600px]';
 
   return (
     <aside
@@ -290,7 +293,7 @@ export default function Inspector() {
       </div>
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 overflow-y-auto touch-pan-y" style={{ WebkitOverflowScrolling: 'touch' }}>
         {selectedNode ? renderNodeInspector() : renderEdgeInspector()}
       </div>
     </aside>

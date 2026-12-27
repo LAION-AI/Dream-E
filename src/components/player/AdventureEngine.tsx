@@ -34,7 +34,7 @@
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom';
-import { ArrowLeft, Undo2, Settings, Volume2, VolumeX, ChevronDown, ChevronUp, GripHorizontal, GripVertical, MoveVertical, Pencil, Brain, FileText, Lightbulb, Eye, BookOpen, Home, Users, Sparkles, Columns, Maximize2, X } from 'lucide-react';
+import { ArrowLeft, Undo2, Settings, Volume2, VolumeX, ChevronDown, ChevronUp, GripHorizontal, GripVertical, MoveVertical, Pencil, Brain, FileText, Lightbulb, Eye, BookOpen, Home, Users, Sparkles, Columns, Maximize2, X, GitBranch } from 'lucide-react';
 import { Howl } from 'howler';
 import { usePlayerStore } from '@stores/usePlayerStore';
 import { useProjectStore, suppressHistoryRecording, cancelPendingAutoSave } from '@stores/useProjectStore';
@@ -79,7 +79,8 @@ export default function AdventureEngine() {
   // Query params for "Start from here" / "Continue from here"
   const startNodeParam = searchParams.get('startNode');
   const modeParam = searchParams.get('mode'); // 'fresh' | 'continue'
-  const openWorldParam = searchParams.get('openWorld') === '1';
+  // Open World Mode is the default in game mode unless explicitly turned off with ?openWorld=0
+  const openWorldParam = !isCowriteMode && searchParams.get('openWorld') !== '0';
 
   // Player store — split into targeted selectors to avoid re-rendering
   // the entire game engine when unrelated state changes (e.g., menu toggle
@@ -2748,6 +2749,28 @@ export default function AdventureEngine() {
     console.log(`[AdventureEngine] Went back to scene: ${prevNodeId}`);
   }, [session, project, processNode, stopTTS]);
 
+  // Track desktop vs portrait/mobile viewport so Layout A uses a single unified
+  // touch-scrollable reading column on phones (no nested scroll traps!) and
+  // side-by-side Split Screen on desktop screens.
+  const [isDesktopViewport, setIsDesktopViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const readingScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onResize = () => setIsDesktopViewport(window.innerWidth >= 1024);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Reset scroll cleanly to the top whenever a new scene loads so the player
+  // immediately sees the new scene illustration and opening narration.
+  useEffect(() => {
+    if (readingScrollRef.current) {
+      readingScrollRef.current.scrollTop = 0;
+    }
+  }, [currentScene?.nodeId]);
+
   // Clean up open world abort on unmount
   useEffect(() => {
     return () => {
@@ -2763,7 +2786,7 @@ export default function AdventureEngine() {
   // Loading state
   if (isLoading) {
     return (
-      <div className="h-screen bg-black flex items-center justify-center">
+      <div className="h-[100dvh] bg-black flex items-center justify-center">
         <div className="flex flex-col items-center gap-4">
           <div className="w-12 h-12 border-4 border-gray-600 border-t-white rounded-full animate-spin" />
           <p className="text-white">Loading adventure...</p>
@@ -2775,7 +2798,7 @@ export default function AdventureEngine() {
   // Error state
   if (error || !project || !currentScene) {
     return (
-      <div className="h-screen bg-black flex items-center justify-center">
+      <div className="h-[100dvh] bg-black flex items-center justify-center">
         <div className="text-center text-white">
           <h1 className="text-2xl font-bold mb-4">
             {error || 'Unable to start game'}
@@ -2818,7 +2841,7 @@ export default function AdventureEngine() {
   const activeSceneImageSrc = currentScene.backgroundImage || prevImage || prevImageRef.current;
 
   return (
-    <div className={`h-screen w-screen relative overflow-hidden ${themeClass} bg-gray-950`}>
+    <div className={`h-[100dvh] w-full relative overflow-hidden ${themeClass} bg-gray-950`}>
       {/* Fullscreen Background Image (Cinema mode OR subtle backdrop behind Split mode) */}
       <div className={`absolute inset-0 z-0 ${openWorldMode && splitScreenMode ? 'opacity-20 blur-xl scale-105' : ''}`}>
         {(prevImage || (!currentScene.backgroundImage && prevImageRef.current)) && (
@@ -2866,14 +2889,14 @@ export default function AdventureEngine() {
             <Home size={18} />
           </button>
 
-          {/* Back to Node Editor (Backend Overview) */}
+          {/* Scene Tree / Branching Graph */}
           <button
             onClick={() => handleExitTo(isCowriteMode ? `/cowrite/edit/${projectId}` : `/edit/${projectId}`)}
             className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/80 hover:text-white transition-colors text-xs"
-            title="Inspect Backend Node Graph & Editor"
+            title="View Scene Tree & Jump/Branch to any scene"
           >
-            <ArrowLeft size={16} />
-            <span className="hidden md:inline">Node Editor</span>
+            <GitBranch size={15} className="text-sky-300" />
+            <span>Scenes</span>
           </button>
 
           {/* Undo Scene */}
@@ -2964,100 +2987,22 @@ export default function AdventureEngine() {
       {/*   - Desktop (lg+): Left = Story + Choices + Input | Right = Scene Art */}
       {/* ===================================================================== */}
       {openWorldMode && splitScreenMode ? (
-        <div className="relative z-20 h-[100dvh] w-full pt-14 flex flex-col lg:flex-row overflow-hidden">
-          {/* RIGHT SCREEN ON DESKTOP / TOP CINEMA STAGE ON PORTRAIT MOBILE */}
-          <div className="order-1 lg:order-2 w-full lg:w-[48%] xl:w-[50%] flex-shrink-0 px-2.5 pt-1 pb-1.5 sm:p-4 lg:pl-2 flex flex-col gap-1.5 sm:gap-2">
+        isDesktopViewport ? (
+        /* DESKTOP SPLIT-SCREEN: Left = Scrollable Story/Choices + Pinned Input | Right = Pinned Cinema Image + Cast */
+        <div className="relative z-20 h-[100dvh] w-full pt-14 flex flex-row overflow-hidden">
+          {/* LEFT COLUMN: Story + Choices + Docked Input */}
+          <div className="flex-1 min-h-0 flex flex-col px-4 pb-4 pt-4 pr-2 gap-2 overflow-hidden">
             <div
-              onClick={() => activeSceneImageSrc && setImageLightboxOpen(true)}
-              className="relative w-full h-[33dvh] min-h-[200px] max-h-[340px] lg:h-auto lg:max-h-none lg:flex-1 rounded-2xl overflow-hidden bg-black/70 border border-white/15 shadow-2xl cursor-zoom-in group"
-              title="Tap to inspect full-size scene image"
+              ref={readingScrollRef}
+              className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 scrollbar-thin"
             >
-              {activeSceneImageSrc ? (
-                <img
-                  src={getBlobUrl(activeSceneImageSrc)}
-                  alt="Current scene illustration"
-                  className="w-full h-full object-cover transition-opacity duration-700"
-                  style={{ opacity: imageOpacity }}
-                />
-              ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center text-white/40 text-xs gap-2 p-6 text-center">
-                  <Sparkles className="w-8 h-8 text-purple-400/50 animate-pulse" />
-                  <span>Scene image will appear here</span>
-                </div>
-              )}
-
-              {/* Subtle status badge over cinema image when generating */}
-              {owGenerating && (
-                <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-sm border border-purple-400/40 text-[11px] text-purple-200 flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 animate-spin" />
-                  <span>Generating next beat...</span>
-                </div>
-              )}
-
-              {/* Subtle zoom pill */}
-              <div className="absolute bottom-2 right-2 opacity-75 lg:opacity-0 group-hover:opacity-100 transition-opacity px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-sm border border-white/10 text-[10px] text-white/85 pointer-events-none">
-                Tap to zoom
-              </div>
-            </div>
-
-            {/* Quick Entity Portrait Strip (visible on BOTH Mobile & Desktop for 1-tap Cast & Style Sheets!) */}
-            {liveEntities.length > 0 && (
-              <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto py-0.5 px-0.5 no-scrollbar">
-                {liveEntities.slice(0, 8).map((ent) => (
-                  <button
-                    key={ent.id}
-                    onClick={() => {
-                      setPendingProposals([{
-                        entityId: ent.id,
-                        entityName: ent.name,
-                        category: ent.category,
-                        isPlayerCharacter: ent.isPlayerCharacter,
-                        description: ent.description || ent.summary || '',
-                        prompt: ent.summary || ent.description?.slice(0, 350) || ent.name,
-                        imageDataUrl: ent.referenceImage,
-                        styleSheetDataUrl: ent.styleSheetImage,
-                        stage: 'portrait',
-                      }]);
-                      setShowApprovalOverlay(true);
-                    }}
-                    className="flex items-center gap-1.5 sm:gap-2 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-xl bg-black/55 hover:bg-black/80 active:scale-[0.98] border border-white/10 hover:border-purple-400/50 transition-all flex-shrink-0"
-                    title={`${ent.name} — Tap to view/refine portrait or Character Style Sheet`}
-                  >
-                    {ent.referenceImage && !ent.referenceImage.startsWith('asset:') ? (
-                      <img
-                        src={getBlobUrl(ent.referenceImage)}
-                        alt={ent.name}
-                        className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg object-cover border border-white/20"
-                      />
-                    ) : (
-                      <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-[10px] text-purple-200 font-bold">
-                        {ent.name.slice(0, 2).toUpperCase()}
-                      </div>
-                    )}
-                    <div className="text-left">
-                      <p className="text-[11px] sm:text-xs font-medium text-white/90 leading-tight max-w-[92px] sm:max-w-[110px] truncate">{ent.name}</p>
-                      <p className="text-[9px] sm:text-[10px] text-white/50 leading-tight">
-                        {ent.isPlayerCharacter ? 'PC' : ent.category}
-                        {ent.styleSheetImage ? ' · Sheet ✓' : ''}
-                      </p>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* LEFT SCREEN ON DESKTOP / LOWER READING + CONTROLS ON PORTRAIT MOBILE */}
-          <div className="order-2 lg:order-1 flex-1 min-h-0 flex flex-col px-2.5 sm:px-4 pb-[max(0.65rem,env(safe-area-inset-bottom))] lg:pt-4 lg:pr-2 gap-2 overflow-hidden">
-            {/* Scrollable Story Text & Choices */}
-            <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
               {owGenerating ? (
                 <DialogBox
                   speakerName="Narrator"
                   text={owStreamText || 'Weaving the next scene...'}
                   onComplete={() => {}}
                   textSpeed={0}
-                  maxHeight={9999}
+                  inlineScroll={false}
                 />
               ) : (
                 <DialogBox
@@ -3065,7 +3010,7 @@ export default function AdventureEngine() {
                   text={currentScene.storyText}
                   onComplete={handleTypingComplete}
                   textSpeed={dialogEditing ? 0 : preferences.textSpeed}
-                  maxHeight={9999}
+                  inlineScroll={false}
                   editable={dialogEditing}
                   onTextChange={handleSceneTextEdit}
                   ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
@@ -3073,26 +3018,25 @@ export default function AdventureEngine() {
                 />
               )}
 
-              {/* Ready to Advance Banner */}
               {owPendingResult && (
                 <button
                   onClick={handleAdvanceToOwScene}
-                  className="w-full py-3.5 px-4 rounded-xl text-sm sm:text-base font-semibold bg-gradient-to-r from-amber-500 to-yellow-400 text-black hover:from-amber-400 hover:to-yellow-300 shadow-lg shadow-amber-500/30 animate-pulse transition-all"
+                  className="w-full py-3.5 px-4 rounded-xl text-base font-semibold bg-gradient-to-r from-amber-500 to-yellow-400 text-black hover:from-amber-400 hover:to-yellow-300 shadow-lg shadow-amber-500/30 animate-pulse transition-all"
                 >
                   Continue to Next Scene →
                 </button>
               )}
 
-              {/* Choices */}
               {!isTyping && currentScene.choices.length > 0 && !owGenerating && !owPendingResult && !isDreamRoomScene && (
-                <ChoiceList
-                  choices={currentScene.choices}
-                  onSelect={handleChoice}
-                />
+                <div className="pb-4">
+                  <ChoiceList
+                    choices={currentScene.choices}
+                    onSelect={handleChoice}
+                  />
+                </div>
               )}
             </div>
 
-            {/* Pinned Open World Input + Mic Bar */}
             {!owGenerating && (
               <div className="flex-shrink-0">
                 <OpenWorldInput
@@ -3110,7 +3054,235 @@ export default function AdventureEngine() {
               </div>
             )}
           </div>
+
+          {/* RIGHT COLUMN: Pinned Cinema Stage + Cast Strip */}
+          <div className="w-[48%] xl:w-[50%] flex-shrink-0 p-4 pl-2 flex flex-col gap-2">
+            <div
+              onClick={() => activeSceneImageSrc && setImageLightboxOpen(true)}
+              className="relative w-full flex-1 rounded-2xl overflow-hidden bg-black/70 border border-white/15 shadow-2xl cursor-zoom-in group"
+              title="Tap to inspect full-size scene image"
+            >
+              {activeSceneImageSrc ? (
+                <img
+                  src={getBlobUrl(activeSceneImageSrc)}
+                  alt="Current scene illustration"
+                  className="w-full h-full object-cover transition-opacity duration-700"
+                  style={{ opacity: imageOpacity }}
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center text-white/40 text-xs gap-2 p-6 text-center">
+                  <Sparkles className="w-8 h-8 text-purple-400/50 animate-pulse" />
+                  <span>Scene image will appear here</span>
+                </div>
+              )}
+
+              {owGenerating && (
+                <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-sm border border-purple-400/40 text-[11px] text-purple-200 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 animate-spin" />
+                  <span>Generating next beat...</span>
+                </div>
+              )}
+
+              <div className="absolute bottom-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-sm border border-white/10 text-[10px] text-white/85 pointer-events-none">
+                Tap to zoom
+              </div>
+            </div>
+
+            {liveEntities.length > 0 && (
+              <div className="flex items-center gap-2 overflow-x-auto py-0.5 px-0.5 scrollbar-hide">
+                {liveEntities.slice(0, 8).map((ent) => (
+                  <button
+                    key={ent.id}
+                    onClick={() => {
+                      setPendingProposals([{
+                        entityId: ent.id,
+                        entityName: ent.name,
+                        category: ent.category,
+                        isPlayerCharacter: ent.isPlayerCharacter,
+                        description: ent.description || ent.summary || '',
+                        prompt: ent.summary || ent.description?.slice(0, 350) || ent.name,
+                        imageDataUrl: ent.referenceImage,
+                        styleSheetDataUrl: ent.styleSheetImage,
+                        stage: 'portrait',
+                      }]);
+                      setShowApprovalOverlay(true);
+                    }}
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-black/55 hover:bg-black/80 active:scale-[0.98] border border-white/10 hover:border-purple-400/50 transition-all flex-shrink-0"
+                    title={`${ent.name} — Tap to view/refine portrait or Character Style Sheet`}
+                  >
+                    {ent.referenceImage && !ent.referenceImage.startsWith('asset:') ? (
+                      <img
+                        src={getBlobUrl(ent.referenceImage)}
+                        alt={ent.name}
+                        className="w-7 h-7 rounded-lg object-cover border border-white/20"
+                      />
+                    ) : (
+                      <div className="w-7 h-7 rounded-lg bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-[10px] text-purple-200 font-bold">
+                        {ent.name.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="text-left">
+                      <p className="text-xs font-medium text-white/90 leading-tight max-w-[110px] truncate">{ent.name}</p>
+                      <p className="text-[10px] text-white/50 leading-tight">
+                        {ent.isPlayerCharacter ? 'PC' : ent.category}
+                        {ent.styleSheetImage ? ' · Sheet ✓' : ''}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
+        ) : (
+        /* PORTRAIT MOBILE: Unified smooth-scroll reading column (Cinema Image + Cast + Full Story + Choices)
+           with Top Bar & Bottom Action/Mic Bar pinned cleanly — ZERO nested scroll traps! */
+        <div className="relative z-20 h-[100dvh] w-full pt-14 flex flex-col overflow-hidden">
+          <div
+            ref={readingScrollRef}
+            className="flex-1 min-h-0 overflow-y-auto touch-pan-y px-2.5 pt-1 pb-6 space-y-2.5 scrollbar-thin"
+            style={{ WebkitOverflowScrolling: 'touch', overscrollBehaviorY: 'contain' }}
+          >
+            {/* Cinema Scene Image (scrolls smoothly away when reading long narration!) */}
+            <div
+              onClick={() => activeSceneImageSrc && setImageLightboxOpen(true)}
+              className="relative w-full aspect-video max-h-[34dvh] min-h-[185px] rounded-2xl overflow-hidden bg-black/70 border border-white/15 shadow-2xl cursor-zoom-in"
+              title="Tap to inspect full-size scene image"
+            >
+              {activeSceneImageSrc ? (
+                <img
+                  src={getBlobUrl(activeSceneImageSrc)}
+                  alt="Current scene illustration"
+                  className="w-full h-full object-cover transition-opacity duration-700"
+                  style={{ opacity: imageOpacity }}
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center text-white/40 text-xs gap-2 p-6 text-center">
+                  <Sparkles className="w-8 h-8 text-purple-400/50 animate-pulse" />
+                  <span>Scene image will appear here</span>
+                </div>
+              )}
+
+              {owGenerating && (
+                <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-sm border border-purple-400/40 text-[11px] text-purple-200 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 animate-spin" />
+                  <span>Generating next beat...</span>
+                </div>
+              )}
+
+              <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-sm border border-white/10 text-[10px] text-white/85 pointer-events-none">
+                Tap to zoom
+              </div>
+            </div>
+
+            {/* Horizontal Cast Avatar Strip */}
+            {liveEntities.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto touch-pan-x py-0.5 px-0.5 scrollbar-hide">
+                {liveEntities.slice(0, 10).map((ent) => (
+                  <button
+                    key={ent.id}
+                    onClick={() => {
+                      setPendingProposals([{
+                        entityId: ent.id,
+                        entityName: ent.name,
+                        category: ent.category,
+                        isPlayerCharacter: ent.isPlayerCharacter,
+                        description: ent.description || ent.summary || '',
+                        prompt: ent.summary || ent.description?.slice(0, 350) || ent.name,
+                        imageDataUrl: ent.referenceImage,
+                        styleSheetDataUrl: ent.styleSheetImage,
+                        stage: 'portrait',
+                      }]);
+                      setShowApprovalOverlay(true);
+                    }}
+                    className="flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/55 active:scale-[0.98] border border-white/10 transition-all flex-shrink-0"
+                  >
+                    {ent.referenceImage && !ent.referenceImage.startsWith('asset:') ? (
+                      <img
+                        src={getBlobUrl(ent.referenceImage)}
+                        alt={ent.name}
+                        className="w-6 h-6 rounded-lg object-cover border border-white/20"
+                      />
+                    ) : (
+                      <div className="w-6 h-6 rounded-lg bg-purple-500/20 border border-purple-400/30 flex items-center justify-center text-[10px] text-purple-200 font-bold">
+                        {ent.name.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="text-left">
+                      <p className="text-[11px] font-medium text-white/90 leading-tight max-w-[96px] truncate">{ent.name}</p>
+                      <p className="text-[9px] text-white/50 leading-tight">
+                        {ent.isPlayerCharacter ? 'PC' : ent.category}
+                        {ent.styleSheetImage ? ' · Sheet ✓' : ''}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Naturally expanding Story Text — ZERO inner scroll trap! */}
+            {owGenerating ? (
+              <DialogBox
+                speakerName="Narrator"
+                text={owStreamText || 'Weaving the next scene...'}
+                onComplete={() => {}}
+                textSpeed={0}
+                inlineScroll={false}
+              />
+            ) : (
+              <DialogBox
+                speakerName={currentScene.speakerName}
+                text={currentScene.storyText}
+                onComplete={handleTypingComplete}
+                textSpeed={dialogEditing ? 0 : preferences.textSpeed}
+                inlineScroll={false}
+                editable={dialogEditing}
+                onTextChange={handleSceneTextEdit}
+                ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
+                onToggleTTS={handleToggleTTS}
+              />
+            )}
+
+            {/* Ready to Advance Banner */}
+            {owPendingResult && (
+              <button
+                onClick={handleAdvanceToOwScene}
+                className="w-full py-3.5 px-4 rounded-xl text-sm font-semibold bg-gradient-to-r from-amber-500 to-yellow-400 text-black shadow-lg shadow-amber-500/30 animate-pulse transition-all"
+              >
+                Continue to Next Scene →
+              </button>
+            )}
+
+            {/* Choices */}
+            {!isTyping && currentScene.choices.length > 0 && !owGenerating && !owPendingResult && !isDreamRoomScene && (
+              <div className="pb-2">
+                <ChoiceList
+                  choices={currentScene.choices}
+                  onSelect={handleChoice}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Pinned Bottom Open World Input + Mic ASR Bar */}
+          {!owGenerating && (
+            <div className="flex-shrink-0 px-2.5 pt-1.5 pb-[max(0.6rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-gray-950 via-gray-950/95 to-transparent">
+              <OpenWorldInput
+                onSubmit={(text, attachedImages) => {
+                  owExistingChoiceRef.current = null;
+                  handleOpenWorldAction(text, attachedImages);
+                }}
+                disabled={owGenerating}
+                placeholder={
+                  isDreamRoomScene
+                    ? 'Describe your story or tap mic...'
+                    : 'What do you say or do?'
+                }
+              />
+            </div>
+          )}
+        </div>
+        )
       ) : (
       /* ===================================================================== */
       /* LAYOUT B: CLASSIC FULLSCREEN CINEMA OVERLAY                           */

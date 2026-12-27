@@ -63,7 +63,7 @@ export default function SceneInspector({ node }: SceneInspectorProps) {
   const navigate = useNavigate();
   const { projectId } = useParams<{ projectId: string }>();
   const [activeTab, setActiveTab] = useState('media');
-  const [openWorldEnabled, setOpenWorldEnabled] = useState(false);
+  const [openWorldEnabled, setOpenWorldEnabled] = useState(true);
   const [showAiResponse, setShowAiResponse] = useState(false);
   const [aiResponseText, setAiResponseText] = useState('');
   const [ttsGenerating, setTtsGenerating] = useState(false);
@@ -246,30 +246,31 @@ export default function SceneInspector({ node }: SceneInspectorProps) {
           <Button
             variant="primary"
             size="sm"
+            leftIcon={<SkipForward size={14} />}
+            className="flex-1"
+            title={hasAutosave ? 'Continue/branch from this scene with your saved state' : 'Play from this scene'}
+            onClick={async () => {
+              await saveProject();
+              const ow = openWorldEnabled ? '&openWorld=1' : '';
+              const mode = hasAutosave ? 'continue' : 'fresh';
+              navigate(`/play/${projectId}?startNode=${node.id}&mode=${mode}${ow}`);
+            }}
+          >
+            Continue Here
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             leftIcon={<Play size={14} />}
             className="flex-1"
+            title="Start fresh from this scene (reset variables)"
             onClick={async () => {
               await saveProject();
               const ow = openWorldEnabled ? '&openWorld=1' : '';
               navigate(`/play/${projectId}?startNode=${node.id}&mode=fresh${ow}`);
             }}
           >
-            Start Here
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            leftIcon={<SkipForward size={14} />}
-            className="flex-1"
-            disabled={!hasAutosave}
-            title={hasAutosave ? 'Jump to this scene with your saved variable state' : 'No autosave available — play the game first'}
-            onClick={async () => {
-              await saveProject();
-              const ow = openWorldEnabled ? '&openWorld=1' : '';
-              navigate(`/play/${projectId}?startNode=${node.id}&mode=continue${ow}`);
-            }}
-          >
-            Continue Here
+            Start Fresh
           </Button>
         </div>
         <label className="flex items-center gap-2 cursor-pointer text-sm text-editor-muted hover:text-editor-text transition-colors">
@@ -280,7 +281,7 @@ export default function SceneInspector({ node }: SceneInspectorProps) {
             className="w-3.5 h-3.5 rounded border-editor-border accent-purple-500"
           />
           <span>Open World Mode</span>
-          <span className="text-xs text-editor-muted/60">(free-form actions)</span>
+          <span className="text-xs text-editor-muted/60">(default)</span>
         </label>
       </div>
 

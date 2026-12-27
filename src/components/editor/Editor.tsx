@@ -77,6 +77,8 @@ import {
   X,
   Presentation,
   Film,
+  Compass,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { useProjectStore } from '@stores/useProjectStore';
 import { useEditorStore } from '@stores/useEditorStore';
@@ -250,6 +252,18 @@ function EditorInner() {
   // Local state for React Flow
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+
+  // Responsive mobile detection (<1024px) for touch-first scene branching UX
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+  );
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 1024);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // Modal states
   const [isHelpOpen, setIsHelpOpen] = useState(false);
@@ -591,58 +605,84 @@ function EditorInner() {
    */
   const findDeepestSceneNode = useCallback((proj: { nodes: any[]; edges: any[]; settings: any } | null) => {
     if (!proj || proj.nodes.length === 0) return null;
-    const startNodeId = proj.settings.startNodeId;
-    if (!startNodeId) return null;
+    const sceneNodes = proj.nodes.filter(n => n.type === 'scene');
+    if (sceneNodes.length === 0) return null;
 
-    // Build adjacency list from edges (source → targets)
-    const adj = new Map<string, string[]>();
-    for (const edge of proj.edges) {
-      if (!adj.has(edge.source)) adj.set(edge.source, []);
-      adj.get(edge.source)!.push(edge.target);
-    }
+    const startNodeId = proj.settings?.startNodeId;
+    if (startNodeId && proj.nodes.some(n => n.id === startNodeId)) {
+      const adj = new Map<string, string[]>();
+      for (const edge of proj.edges) {
+        if (!adj.has(edge.source)) adj.set(edge.source, []);
+        adj.get(edge.source)!.push(edge.target);
+      }
 
-    // BFS from start node to find the farthest scene node
-    const visited = new Set<string>();
-    const queue: { id: string; depth: number }[] = [{ id: startNodeId, depth: 0 }];
-    visited.add(startNodeId);
+      const visited = new Set<string>([startNodeId]);
+      const queue: { id: string; depth: number }[] = [{ id: startNodeId, depth: 0 }];
+      let deepestScene: { id: string; depth: number } | null = null;
 
-    let deepestScene: { id: string; depth: number } | null = null;
-
-    while (queue.length > 0) {
-      const { id, depth } = queue.shift()!;
-      const node = proj.nodes.find(n => n.id === id);
-      if (node && node.type === 'scene') {
-        if (!deepestScene || depth > deepestScene.depth) {
-          deepestScene = { id, depth };
+      while (queue.length > 0) {
+        const { id, depth } = queue.shift()!;
+        const node = proj.nodes.find(n => n.id === id);
+        if (node && node.type === 'scene') {
+          if (!deepestScene || depth >= deepestScene.depth) {
+            deepestScene = { id, depth };
+          }
+        }
+        const neighbors = adj.get(id) || [];
+        for (const next of neighbors) {
+          if (!visited.has(next)) {
+            visited.add(next);
+            queue.push({ id: next, depth: depth + 1 });
+          }
         }
       }
-      const neighbors = adj.get(id) || [];
-      for (const next of neighbors) {
-        if (!visited.has(next)) {
-          visited.add(next);
-          queue.push({ id: next, depth: depth + 1 });
-        }
+
+      if (deepestScene) {
+        const found = proj.nodes.find(n => n.id === deepestScene!.id);
+        if (found) return found;
       }
     }
 
-    return deepestScene ? proj.nodes.find(n => n.id === deepestScene!.id) : null;
+    // Fallback: always return the latest scene node in the project
+    return sceneNodes[sceneNodes.length - 1];
   }, []);
 
   /**
-   * Focus on a specific node when returning from play mode or loading a project.
+   * Focus & center camera cleanly on a target node (default: latest/deepest scene).
+   * On mobile, offsets slightly downward so the node sits squarely in the visible
+   * upper area right above the floating Quick-Play card.
+   */
+  const focusCameraOnNode = useCallback((targetNode: any, zoomLevel?: number) => {
+    if (!targetNode) return;
+    const rfNode: any = reactFlow.getNodes().find((n: any) => n.id === targetNode.id);
+    const pos = rfNode?.position ?? targetNode.position ?? { x: 0, y: 0 };
+    const w = rfNode?.measured?.width ?? rfNode?.width ?? 260;
+    const h = rfNode?.measured?.height ?? rfNode?.height ?? 160;
+    const zoom = zoomLevel ?? (isMobile ? 0.82 : 0.85);
+    const x = pos.x + w / 2;
+    const y = pos.y + h / 2 + (isMobile ? 110 : 0);
+    reactFlow.setCenter(x, y, { zoom, duration: 300 });
+    selectNode(targetNode.id);
+  }, [isMobile, reactFlow, selectNode]);
+
+  /**
+   * Focus on the latest/active scene node whenever entering the scene graph.
    * Priority:
-   *   1. focusNodeId from editor store (set by AdventureEngine before navigating back)
-   *   2. Deepest scene node (longest path from start — the "latest" OW scene)
-   * Also selects the node in the inspector.
+   *   1. focusNodeId from editor store (e.g. scene we just came from)
+   *   2. Deepest / latest scene node in the story graph
    */
   const focusConsumedRef = useRef(false);
   useEffect(() => {
+    focusConsumedRef.current = false;
+    setMobileInspectorOpen(false);
+  }, [projectId]);
+
+  useEffect(() => {
     if (focusConsumedRef.current) return;
-    if (!projectNodes || projectNodes.length === 0) return;
+    if (!projectNodes || projectNodes.length === 0 || nodes.length === 0) return;
 
     const { focusNodeId, setFocusNodeId } = useEditorStore.getState();
 
-    // Find the target node: explicit focusNodeId, or deepest scene as fallback
     let targetNode = focusNodeId
       ? projectNodes.find(n => n.id === focusNodeId)
       : null;
@@ -654,18 +694,16 @@ function EditorInner() {
 
     if (!targetNode) return;
 
-    focusConsumedRef.current = true;
-    const targetId = targetNode.id;
-    setTimeout(() => {
-      reactFlow.setCenter(
-        targetNode!.position.x + 150,
-        targetNode!.position.y + 80,
-        { zoom: 0.85, duration: 400 }
-      );
-      selectNode(targetId);
+    const target = targetNode;
+    // Wait briefly for React Flow to measure node sizes, then focus & mark consumed
+    // ONLY when the callback actually executes (never cancel-and-skip!).
+    const timer = setTimeout(() => {
+      focusConsumedRef.current = true;
+      focusCameraOnNode(target);
       if (focusNodeId) setFocusNodeId(null);
-    }, 300);
-  }, [projectNodes, nodes, selectNode, reactFlow, findDeepestSceneNode]);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [projectNodes, nodes.length, focusCameraOnNode, findDeepestSceneNode]);
 
   /**
    * Handle new connection between nodes.
@@ -1406,10 +1444,21 @@ function EditorInner() {
     }
   };
 
+  const latestSceneNode = useMemo(() => {
+    const proj = useProjectStore.getState().currentProject;
+    return findDeepestSceneNode(proj);
+  }, [projectNodes, projectEdges, projectSettings, findDeepestSceneNode]);
+
+  const selectedSceneNode = useMemo(() => {
+    if (!selectedNodeId || !projectNodes) return null;
+    const found = projectNodes.find(n => n.id === selectedNodeId);
+    return found && found.type === 'scene' ? found : null;
+  }, [selectedNodeId, projectNodes]);
+
   // Loading state
   if (isLoading) {
     return (
-      <div className="h-screen bg-editor-bg flex items-center justify-center">
+      <div className="h-[100dvh] bg-editor-bg flex items-center justify-center">
         <div className="flex flex-col items-center gap-4">
           <div className="w-12 h-12 border-4 border-editor-border border-t-editor-accent rounded-full animate-spin" />
           <p className="text-editor-muted">Loading project...</p>
@@ -1421,13 +1470,13 @@ function EditorInner() {
   // Error state
   if (error || !hasProject) {
     return (
-      <div className="h-screen bg-editor-bg flex items-center justify-center">
+      <div className="h-[100dvh] bg-editor-bg flex items-center justify-center">
         <div className="text-center">
           <h1 className="text-2xl font-bold text-error mb-4">
             {error || 'Project not found'}
           </h1>
-          <Button onClick={() => navigate(isCowriteMode ? '/cowrite' : '/game')}>
-            Back to Dashboard
+          <Button onClick={() => navigate(isCowriteMode ? '/cowrite' : '/')}>
+            Back to Start Menu
           </Button>
         </div>
       </div>
@@ -1435,35 +1484,66 @@ function EditorInner() {
   }
 
   return (
-    <div className="h-screen bg-editor-bg flex flex-col overflow-hidden">
+    <div className="h-[100dvh] bg-editor-bg flex flex-col overflow-hidden">
       {/* ==================== TOP BAR ==================== */}
-      <header className="h-12 bg-editor-surface border-b border-editor-border flex items-center justify-between px-4 flex-shrink-0">
+      <header className="h-12 bg-editor-surface border-b border-editor-border flex items-center justify-between px-2.5 lg:px-4 flex-shrink-0 gap-2">
         {/* Left: Back button and title */}
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-2 lg:gap-4 min-w-0">
           <button
-            onClick={() => navigate(isCowriteMode ? '/cowrite' : '/game')}
-            className="p-2 rounded hover:bg-editor-border text-editor-muted hover:text-editor-text"
-            title="Back to Dashboard"
+            onClick={() => navigate(isCowriteMode ? '/cowrite' : '/')}
+            className="p-2 rounded hover:bg-editor-border text-editor-muted hover:text-editor-text flex-shrink-0"
+            title="Back to Start Menu"
           >
             <ArrowLeft size={20} />
           </button>
 
-          <div className="flex items-center gap-2">
-            <h1 className="font-semibold text-editor-text">
+          <div className="flex items-center gap-2 min-w-0">
+            <h1 className="font-semibold text-sm lg:text-base text-editor-text truncate">
               {projectTitle || 'Untitled'}
             </h1>
             {isSaving ? (
-              <span className="text-xs text-editor-muted animate-pulse">Saving...</span>
+              <span className="text-xs text-editor-muted animate-pulse hidden sm:inline">Saving...</span>
             ) : isDirty ? (
-              <span className="text-editor-muted text-sm" title="Unsaved changes">•</span>
+              <span className="text-editor-muted text-sm hidden sm:inline" title="Unsaved changes">•</span>
             ) : (
-              <span className="text-xs text-green-500">Saved</span>
+              <span className="text-xs text-green-500 hidden sm:inline">Saved</span>
             )}
           </div>
         </div>
 
-        {/* Right: Actions */}
-        <div className="flex items-center gap-2">
+        {/* Mobile Compact Actions (<1024px) */}
+        <div className="flex lg:hidden items-center gap-1.5 flex-shrink-0">
+          {latestSceneNode && (
+            <button
+              onClick={() => focusCameraOnNode(latestSceneNode)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-editor-bg border border-editor-border text-editor-text active:scale-95 transition-all"
+              title="Jump to latest scene"
+            >
+              <Compass size={14} className="text-sky-400" />
+              <span>Latest</span>
+            </button>
+          )}
+          <button
+            disabled={pendingUploads > 0}
+            onClick={async () => {
+              if (pendingUploads > 0) return;
+              await saveProject();
+              const target = selectedSceneNode || latestSceneNode;
+              if (target && !isCowriteMode) {
+                navigate(`/play/${projectId}?startNode=${target.id}&mode=continue&openWorld=1`);
+              } else {
+                navigate(isCowriteMode ? `/cowrite/play/${projectId}` : `/play/${projectId}?openWorld=1`);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-gradient-to-r from-indigo-500 to-purple-600 text-white shadow-md shadow-indigo-500/25 active:scale-95 transition-all disabled:opacity-50"
+          >
+            <Play size={13} className="fill-current" />
+            <span>Continue</span>
+          </button>
+        </div>
+
+        {/* Right: Desktop Actions (1024px+) */}
+        <div className="hidden lg:flex items-center gap-2">
           {/* Undo/Redo */}
           <button
             onClick={undo}
@@ -1629,7 +1709,7 @@ function EditorInner() {
             {isImporting ? 'Importing...' : 'Import'}
           </Button>
 
-          {/* Play from Start - Auto-saves before playing */}
+          {/* Play (Open World default for game mode) */}
           <Button
             variant="primary"
             size="sm"
@@ -1641,10 +1721,10 @@ function EditorInner() {
                 return;
               }
               await saveProject();
-              navigate(isCowriteMode ? `/cowrite/play/${projectId}` : `/play/${projectId}`);
+              navigate(isCowriteMode ? `/cowrite/play/${projectId}` : `/play/${projectId}?openWorld=1`);
             }}
           >
-            {pendingUploads > 0 ? 'Uploading...' : 'Play from Start'}
+            {pendingUploads > 0 ? 'Uploading...' : (isCowriteMode ? 'Play from Start' : 'Play (Open World)')}
           </Button>
 
           {/* Photo Story — slideshow walkthrough, only for co-writing mode */}
@@ -1699,9 +1779,9 @@ function EditorInner() {
       </header>
 
       {/* ==================== MAIN CONTENT ==================== */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* Toolbar */}
-        {panels.toolbar && (
+      <div className="flex-1 flex overflow-hidden relative">
+        {/* Toolbar (desktop only — keeps mobile canvas clean & spacious) */}
+        {panels.toolbar && !isMobile && (
           <Toolbar
             selectedEdgeId={selectedEdgeId}
             hasSelectedNode={!!selectedNodeId}
@@ -1759,24 +1839,30 @@ function EditorInner() {
             onDragOver={onDragOver}
             nodeTypes={nodeTypes}
             {...{ edgeTypes } as any}
-            fitView
+            fitView={!latestSceneNode}
             snapToGrid={preferences.snapToGrid}
             snapGrid={[preferences.gridSize, preferences.gridSize]}
             defaultEdgeOptions={{
               animated: preferences.animateEdges,
               style: { stroke: '#0ea5e9', strokeWidth: 2 },
             }}
-            minZoom={0.05}
-            maxZoom={4}
+            minZoom={0.12}
+            maxZoom={3}
             proOptions={{ hideAttribution: true }}
-            {...{
-              // Box-select: left-click drag draws selection rectangle,
-              // middle/right-click drag pans. Partial = node only needs to
-              // partially intersect the rectangle to be selected.
-              selectionOnDrag: true,
-              selectionMode: 'partial',
-              panOnDrag: [1, 2],
-            } as any}
+            {...(isMobile
+              ? {
+                  // Touch-friendly 1-finger panning & 2-finger pinch zoom on phones/tablets
+                  panOnDrag: true,
+                  selectionOnDrag: false,
+                  nodesDraggable: false,
+                  nodesConnectable: false,
+                }
+              : {
+                  // Desktop: left-click drag box-selects, middle/right-click pans
+                  selectionOnDrag: true,
+                  selectionMode: 'partial',
+                  panOnDrag: [1, 2],
+                }) as any}
           >
             {/* Background grid */}
             {preferences.showGrid && (
@@ -1794,7 +1880,8 @@ function EditorInner() {
               showInteractive={false}
             />
 
-            {/* Bottom-left actions — auto-layout + batch delete */}
+            {/* Bottom-left actions — desktop only */}
+            {!isMobile && (
             <Panel position="bottom-left" className="ml-14 flex gap-2">
               <button
                 onClick={handleAutoLayout}
@@ -1817,9 +1904,10 @@ function EditorInner() {
                 </button>
               )}
             </Panel>
+            )}
 
-            {/* MiniMap */}
-            {panels.minimap && (
+            {/* MiniMap — desktop only */}
+            {panels.minimap && !isMobile && (
               <MiniMap
                 className="bg-editor-surface border border-editor-border rounded-lg"
                 {...{ zoomable: true, pannable: true } as any}
@@ -1850,9 +1938,62 @@ function EditorInner() {
           </div>
         </div>
 
-        {/* Inspector */}
-        {panels.inspector && (selectedNodeId || selectedEdgeId) && (
-          <Inspector />
+        {/* Mobile Floating Scene Quick-Play / Branch Card */}
+        {isMobile && !mobileInspectorOpen && selectedSceneNode && !isCowriteMode && (
+          <div className="absolute bottom-3 left-3 right-3 z-30 rounded-2xl bg-editor-surface/95 backdrop-blur-md border border-indigo-400/35 shadow-2xl p-3.5 space-y-2.5 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 mb-0.5">
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                    latestSceneNode?.id === selectedSceneNode.id
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                      : 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                  }`}>
+                    {latestSceneNode?.id === selectedSceneNode.id ? 'Latest Scene' : 'Scene Branch'}
+                  </span>
+                  <span className="text-xs font-semibold text-white truncate">
+                    {selectedSceneNode.label || 'Scene'}
+                  </span>
+                </div>
+                <p className="text-xs text-white/65 line-clamp-2 leading-snug">
+                  {String((selectedSceneNode.data as any)?.storyText || 'Tap Continue to play from this scene.')}
+                </p>
+              </div>
+              <button
+                onClick={() => selectNode(null)}
+                className="p-1.5 rounded-lg text-white/50 hover:text-white hover:bg-white/10"
+                title="Hide card"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={async () => {
+                  await saveProject();
+                  navigate(`/play/${projectId}?startNode=${selectedSceneNode.id}&mode=continue&openWorld=1`);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-sm font-semibold bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 text-white shadow-lg shadow-purple-500/25 active:scale-[0.98] transition-all"
+              >
+                <Play size={15} className="fill-current" />
+                <span>Continue / Branch Here</span>
+              </button>
+              <button
+                onClick={() => setMobileInspectorOpen(true)}
+                className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs font-medium bg-editor-bg border border-editor-border text-editor-text active:scale-95 transition-all"
+                title="Inspect or edit scene details"
+              >
+                <SlidersHorizontal size={14} />
+                <span>Edit</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inspector — Desktop sidebar OR Mobile slide-over drawer when Edit is tapped */}
+        {panels.inspector && (selectedNodeId || selectedEdgeId) && (!isMobile || mobileInspectorOpen) && (
+          <Inspector onClose={isMobile ? () => setMobileInspectorOpen(false) : undefined} />
         )}
       </div>
 
