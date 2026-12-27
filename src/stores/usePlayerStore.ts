@@ -39,6 +39,8 @@ import { clearOwContextStore } from '@/utils/owContextStore';
  * User preferences for playing games.
  */
 export interface PlayerPreferences {
+  /** Whether background music is enabled */
+  musicEnabled: boolean;
   /** Master volume (0-1) */
   masterVolume: number;
   /** Music volume (0-1) */
@@ -182,8 +184,9 @@ interface PlayerState {
  * DEFAULT PLAYER PREFERENCES
  */
 const DEFAULT_PREFERENCES: PlayerPreferences = {
+  musicEnabled: true,
   masterVolume: 1,
-  musicVolume: 0.7,
+  musicVolume: 0.45,
   sfxVolume: 0.8,
   voiceVolume: 1,
   textSpeed: 30,

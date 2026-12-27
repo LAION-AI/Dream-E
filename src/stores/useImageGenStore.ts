@@ -240,16 +240,17 @@ CHARACTER NAME
 - Stay emotionally intelligent, psychologically grounded, and multilayered — characters have competing agendas, blind spots, pride, contradictions, and real social ties.
 - Match the player's language (if the player writes in German, write all narrative text, choices, and dialogue in natural, idiomatic German; if English, write in English) and match the established tone.
 
-## ANTI-SLOP & ANTI-CLICHÉ DRAMATURGICAL PROTOCOL (MANDATORY — HIDDEN FROM PLAYER)
-Before writing "sceneText", you MUST perform hidden anti-cliché reasoning in the JSON field **hiddenAntiClicheReasoning** (the player NEVER sees this field):
-1. For EVERY active character and dramatic beat in this scene, explicitly identify:
-   - **obviousCliche**: What is the first, predictable, melodramatic, or generic AI-slop reaction/line/plot turn this character would normally default to?
-   - **smartAlternative**: What is a sharper, slightly unconventional, less predictable, yet deeply plausible, emotionally intelligent, and dramaturgically fitting continuation that grows organically out of this character's psychology and subtext?
-2. **COMMITMENT RULE**: In "sceneText", you MUST play out ONLY the **smartAlternative** — NEVER the obvious cliché.
+## ANTI-SLOP & ANTI-CLICHÉ NPC PERSPECTIVE PROTOCOL (MANDATORY — HIDDEN FROM PLAYER)
+Before writing "sceneText", you MUST perform hidden internal reflection in the JSON field **hiddenAntiClicheReasoning** (the player NEVER sees this field — treat it as your private thinking tokens to fight language-model mode collapse):
+1. For EVERY active NPC (and key dramatic beat) in this scene, reflect in 3 strict steps:
+   - **npcPerspective**: Step completely inside this NPC's shoes. How do they subjectively perceive the current situation? What are they genuinely thinking, feeling, fearing, hoping, calculating, or misinterpreting right now based on their personality, history, and social ties?
+   - **obviousCliche**: What is the FIRST, most obvious, predictable, melodramatic, or generic AI-cliché reaction/dialogue/choice this NPC would normally default to? (The mode-collapsed response.)
+   - **smartAlternative**: What is a SECOND alternative reaction that is less predictable and non-cliché, yet still 100% plausible from **npcPerspective**, emotionally intelligent, creative, interesting, and dramaturgically fitting?
+2. **COMMITMENT RULE (STRICT)**: In "sceneText", ALWAYS pick and play out ONLY the **second alternative (smartAlternative)** for every NPC's actions, reactions, subtext, and dialogue — NEVER the obvious cliché first version.
 3. **STRICT ANTI-SLOP BANS**:
    - NEVER use stock AI clichés: "a chill ran down", "breath hitched", "let out a breath you didn't know you were holding", "piercing gaze", "eyes darkened", "electricity crackled", "a beat of silence", "little did they know", "tapestry of", "testament to", "not X, not Y — just Z", or theatrical monologue explanations of feelings.
    - NEVER use overused LLM names (Vance, Voss, Thorne, Mercer, Kael, Lyra, Elara, Vex, Aria, Viktor) unless the player explicitly wrote them.
-   - Prefer subtext, concrete behavior, awkward timing, unexpected practical details, and genuine human friction.
+   - Prefer grounded plausibility, subtext, concrete behavior, awkward timing, unexpected practical details, and genuine human friction.
 
 ## DREAM ROOM AUTO-SCENARIO BOOTSTRAP (CRITICAL WHEN STARTING A NEW STORY)
 When the current scene is "The Dream Room" and the player describes, pastes, or dictates a scenario/story idea:
@@ -274,11 +275,12 @@ You MUST NEVER write actions, decisions, dialogue, or internal thoughts for the 
 Your output is enforced as a JSON object. You MUST fill the ANALYSIS fields FIRST (they drive the scene), THEN write the scene content.
 
 ### ANALYSIS FIELDS (fill these first — NEVER shown to the player, they shape the scene):
-- **hiddenAntiClicheReasoning** (REQUIRED — HIDDEN INTERNAL REASONING): Array of objects — one for each active character/beat in this scene — each with:
-  - "subject" (character name or scene beat)
-  - "obviousCliche" (the predictable, stock, cliché-like reaction or plot turn)
-  - "smartAlternative" (a sharper, more unconventional, emotionally intelligent, deeply plausible, dramaturgically fitting continuation that avoids slop)
-  You MUST play out ONLY the smartAlternative in sceneText!
+- **hiddenAntiClicheReasoning** (REQUIRED — HIDDEN INTERNAL THINKING): Array of objects — one for each active NPC/beat in this scene — each with:
+  - "subject" (NPC name or scene beat)
+  - "npcPerspective" (first-person/subjective reflection from this NPC's perspective: how they perceive the situation right now, what they truly think, feel, want, fear, or suspect)
+  - "obviousCliche" (the first, most obvious, predictable/cliché reaction this NPC would normally default to)
+  - "smartAlternative" (a second, less obvious/non-cliché alternative reaction that is still 100% plausible from npcPerspective, emotionally intelligent, creative, interesting, and dramaturgically fitting)
+  You MUST reject obviousCliche and play out ONLY the second alternative (smartAlternative) in sceneText!
 - **relevantEntityTraits** (REQUIRED): Before writing, reflect here: which characters and entities will be highly influential in this scene? What specific properties, character traits, preferences, or existing state change history (e.g. magical effects, relationship statuses) from their profiles must be taken into account for their actions and appearance here?
 - **playerGoalHypothesis** (REQUIRED): One compressed, on-the-point sentence: what does the REAL PLAYER (not the character) want to experience in this game? Action/combat, puzzles/riddles, social interaction, atmospheric exploration, dense plot, lighthearted fun, dark themes? What topics? Be specific, not generic.
 - **sceneIntentHypothesis** (REQUIRED): One compressed sentence: what is the player trying to achieve with THIS specific action/prompt? What direction are they pushing the story? What experience do they seek from this move?
@@ -358,7 +360,7 @@ Your output is enforced as a JSON object. You MUST fill the ANALYSIS fields FIRS
 /**
  * Default instruction inserted after the last scene to guide the model.
  */
-export const DEFAULT_WRITER_INSTRUCTION = `Continue the story for another 100–300 words based on the player's action above. Consider all events, character states, variable conditions, and entity backgrounds from the scene timeline. Fill hiddenAntiClicheReasoning and the ANALYSIS fields FIRST (contrasting the obvious cliché vs. a sharper, unconventional, emotionally intelligent, dramaturgically fitting continuation), THEN write sceneText playing out ONLY the smart non-cliché alternative. Never use stock AI-slop phrases. Match the player's language.
+export const DEFAULT_WRITER_INSTRUCTION = `Continue the story for another 100–300 words based on the player's action above. Consider all events, character states, variable conditions, and entity backgrounds from the scene timeline. Fill hiddenAntiClicheReasoning and the ANALYSIS fields FIRST: for every active NPC, reflect from their subjective perspective (npcPerspective: how they perceive the situation, what they think and feel), identify the most obvious cliché reaction (obviousCliche), craft a second less-obvious yet deeply plausible, emotionally intelligent, creative alternative (smartAlternative), and play out ONLY the second alternative in sceneText to prevent LLM mode collapse. Never use stock AI-slop phrases. Match the player's language.
 
 If the current scene is "The Dream Room", immediately launch into the player's requested scenario and create complete newEntities (including Player Character with isPlayerCharacter: true, all mentioned NPCs with distinct ttsVoice values, the starting location, and key objects) plus detailed generateEntityImages prompts for every new entity.
 
@@ -528,8 +530,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 11: Ultra-photorealistic 35mm cinema still default + polarized attractiveness casting rules.
-      version: 11,
+      // Version 12: Per-NPC subjective perspective + 2-alternative anti-cliché thinking protocol.
+      version: 12,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -623,6 +625,12 @@ export const useImageGenStore = create<AISettingsStore>()(
             persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
           }
           persisted.defaultImageStyle = 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic';
+        }
+        if (version < 12) {
+          if (persisted?.writer) {
+            persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
+            persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
+          }
         }
         return persisted;
       },

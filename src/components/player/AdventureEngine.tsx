@@ -57,7 +57,9 @@ import EntityManager from '@components/entities/EntityManager';
 import ReferenceApprovalOverlay, { type ReferenceProposalItem } from '@components/media/ReferenceApprovalOverlay';
 import { AISettingsModal } from '@components/settings/AISettingsModal';
 import { Modal } from '@components/common';
-import { generateOpenWorldScene, type OpenWorldStatus, type OpenWorldResult } from '@/services/openWorldService';
+import { generateOpenWorldScene, searchAndAssignMusic, type OpenWorldStatus, type OpenWorldResult } from '@/services/openWorldService';
+import { findLongestBranchLatestScene } from '@/utils/graphDepth';
+import { saveLastRoute } from '@services/nativeBridge';
 import { generateId } from '@/utils/idGenerator';
 import { getBlobUrl, evictBlobsExcept, revokeStaleEvictions, collectAssetReplacements, cleanStaleBlobUrls, blobUrlToBase64 } from '@/utils/blobCache';
 import { clearThumbnailCache } from '@/utils/thumbnailCache';
@@ -374,15 +376,24 @@ export default function AdventureEngine() {
       isFading: state.isFading,
     });
 
-    // Prevent overlapping transitions
+    // Prevent overlapping transitions by cleanly resetting any stuck/previous fade
     if (state.isFading) {
-      console.log('[Audio] Already fading, skipping transition');
-      return;
+      console.log('[Audio] Cancelling in-progress fade for new music transition');
+      if (state.currentMusic && state.currentMusicUrl !== newMusicUrl) {
+        try { state.currentMusic.stop(); state.currentMusic.unload(); } catch {}
+        state.currentMusic = null;
+        state.currentMusicUrl = null;
+      }
+      state.isFading = false;
     }
 
-    // Case 1: Same music URL - do nothing
+    // Case 1: Same music URL - ensure volume & playback are active (handles quick mute->unmute!)
     if (newMusicUrl && state.currentMusicUrl === newMusicUrl && state.currentMusic) {
-      console.log('[Audio] Same music, continuing playback');
+      console.log('[Audio] Same music, ensuring active playback at target volume');
+      state.currentMusic.volume(targetVolume);
+      if (!state.currentMusic.playing()) {
+        state.currentMusic.play();
+      }
       return;
     }
 
@@ -469,43 +480,46 @@ export default function AdventureEngine() {
    * Main effect for handling scene audio changes
    * Triggers on node change OR when audio URLs change (for replaced audio files)
    */
+  // Separate Music & Voiceover effects so toggling Background Music ON/OFF
+  // NEVER interrupts or restarts scene voiceover narration!
   useEffect(() => {
     if (!currentScene) return;
 
-    console.log('[Audio] Scene audio update:', {
+    const musicEnabled = preferences.musicEnabled ?? true;
+    const musicVolume = musicEnabled ? preferences.musicVolume * preferences.masterVolume : 0;
+
+    console.log('[Audio] Scene music update:', {
       nodeId: currentScene.nodeId,
+      musicEnabled,
       hasMusic: !!currentScene.backgroundMusic,
       keepPlaying: currentScene.musicKeepPlaying,
-      hasVoiceover: !!currentScene.voiceover,
-      voiceoverAutoplay: currentScene.voiceoverAutoplay,
     });
 
-    const musicVolume = preferences.musicVolume * preferences.masterVolume;
-    const voiceVolume = preferences.voiceVolume * preferences.masterVolume;
-
-    // Handle music with crossfade
     handleMusicChange(
-      currentScene.backgroundMusic,
-      currentScene.musicKeepPlaying,
+      musicEnabled ? currentScene.backgroundMusic : undefined,
+      musicEnabled ? currentScene.musicKeepPlaying : false,
       musicVolume
     );
+  }, [currentScene?.nodeId, currentScene?.backgroundMusic, preferences.musicEnabled]);
 
-    // Handle voiceover
+  useEffect(() => {
+    if (!currentScene) return;
+    const voiceVolume = preferences.voiceVolume * preferences.masterVolume;
+
     handleVoiceover(
       currentScene.voiceover,
       currentScene.voiceoverAutoplay,
       voiceVolume
     );
-
-    // Also depend on audio URLs so effect re-runs when audio files are replaced
-  }, [currentScene?.nodeId, currentScene?.backgroundMusic, currentScene?.voiceover]);
+  }, [currentScene?.nodeId, currentScene?.voiceover]);
 
   /**
-   * Update volume when preferences change
+   * Update volume when preferences change (live updates Music, Voiceover, and streaming TTS!)
    */
   useEffect(() => {
     const state = audioStateRef.current;
-    const musicVolume = preferences.musicVolume * preferences.masterVolume;
+    const musicEnabled = preferences.musicEnabled ?? true;
+    const musicVolume = musicEnabled ? preferences.musicVolume * preferences.masterVolume : 0;
     const voiceVolume = preferences.voiceVolume * preferences.masterVolume;
 
     if (state.currentMusic && !state.isFading) {
@@ -514,7 +528,119 @@ export default function AdventureEngine() {
     if (state.voiceover) {
       state.voiceover.volume(voiceVolume);
     }
-  }, [preferences.musicVolume, preferences.voiceVolume, preferences.masterVolume]);
+    if (ttsPlayerRef.current) {
+      ttsPlayerRef.current.setVolume(voiceVolume);
+    }
+  }, [preferences.musicEnabled, preferences.musicVolume, preferences.voiceVolume, preferences.masterVolume]);
+
+  // Auto-match ambient RPG background music once for existing scenes that have no
+  // track yet (e.g. scenes played before the music endpoint fix) when Music is ON.
+  const autoMusicCheckedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const musicEnabled = preferences.musicEnabled ?? true;
+    if (!musicEnabled || !openWorldMode || !currentScene?.nodeId) return;
+    if (currentScene.backgroundMusic || audioStateRef.current.currentMusic) return;
+    if (currentScene.backgroundImage?.includes('dreamroom')) return;
+    if (autoMusicCheckedRef.current.has(currentScene.nodeId)) return;
+
+    const targetNodeId = currentScene.nodeId;
+    const timer = setTimeout(async () => {
+      const cur = usePlayerStore.getState().currentScene;
+      const prefs = usePlayerStore.getState().preferences;
+      if (!(prefs.musicEnabled ?? true)) return;
+      if (!cur || cur.nodeId !== targetNodeId || cur.backgroundMusic || audioStateRef.current.currentMusic) return;
+
+      // Also check if the underlying project node has a lazy `asset:` music ref
+      const proj = useProjectStore.getState().currentProject;
+      const node = proj?.nodes.find((n) => n.id === targetNodeId);
+      const existingNodeMusic = (node?.data as any)?.backgroundMusic;
+      if (existingNodeMusic) return;
+
+      autoMusicCheckedRef.current.add(targetNodeId);
+      const summary = String((node?.data as any)?.summary || cur.storyText || '').replace(/\s+/g, ' ').trim();
+      const query = summary.slice(0, 140) || 'atmospheric cinematic ambient background';
+      console.log(`[Audio] Auto-matching ambient RPG music for scene ${targetNodeId}: "${query.slice(0, 60)}..."`);
+      const res = await searchAndAssignMusic(query);
+      if (!res?.dataUrl) return;
+
+      const liveCur = usePlayerStore.getState().currentScene;
+      if (liveCur && liveCur.nodeId === targetNodeId && !liveCur.backgroundMusic) {
+        usePlayerStore.getState().setCurrentScene({
+          ...liveCur,
+          backgroundMusic: getBlobUrl(res.dataUrl),
+          musicKeepPlaying: true,
+        });
+      }
+      const ps = useProjectStore.getState();
+      const liveNode = ps.currentProject?.nodes.find((n) => n.id === targetNodeId);
+      if (liveNode && liveNode.type === 'scene' && !(liveNode.data as any)?.backgroundMusic) {
+        const unsup = suppressHistoryRecording();
+        ps.updateNode(targetNodeId, {
+          data: {
+            ...(liveNode.data as any),
+            backgroundMusic: res.dataUrl,
+            musicKeepPlaying: true,
+            musicTrackId: res.metadata.row_id,
+            musicTrackTitle: res.metadata.title,
+          },
+        } as any);
+        unsup();
+        persistCheckpointRef.current?.('auto-music');
+      }
+    }, 900);
+
+    return () => clearTimeout(timer);
+  }, [currentScene?.nodeId, currentScene?.backgroundMusic, openWorldMode, preferences.musicEnabled]);
+
+  // ── CONTINUOUS AUTO-SAVE CHECKPOINT ENGINE ──────────────────────────────────
+  // Serializes overlapping saves so text-ready, scene-advance, image-ready, and
+  // music-ready checkpoints NEVER race or drop data when Android closes the app.
+  const checkpointInFlightRef = useRef(false);
+  const checkpointPendingRef = useRef(false);
+  const persistCheckpointRef = useRef<((reason: string) => void) | null>(null);
+
+  const persistCheckpoint = useCallback((reason: string) => {
+    if (checkpointInFlightRef.current) {
+      checkpointPendingRef.current = true;
+      return;
+    }
+    checkpointInFlightRef.current = true;
+    (async () => {
+      try {
+        console.log(`[AdventureEngine] Continuous checkpoint save (${reason})...`);
+        await usePlayerStore.getState().autosave();
+        const ps = useProjectStore.getState();
+        if (ps.currentProject) {
+          await ps.saveAndOffloadAssets();
+        }
+      } catch (err) {
+        console.warn(`[AdventureEngine] Checkpoint save (${reason}) failed:`, err);
+      } finally {
+        checkpointInFlightRef.current = false;
+        if (checkpointPendingRef.current) {
+          checkpointPendingRef.current = false;
+          persistCheckpoint('queued-followup');
+        }
+      }
+    })();
+  }, []);
+  persistCheckpointRef.current = persistCheckpoint;
+
+  // Flush save immediately when Android backgrounds or closes the app!
+  useEffect(() => {
+    const flushNow = () => {
+      if (document.visibilityState === 'hidden' || !document.hasFocus()) {
+        persistCheckpoint('app-background');
+      }
+    };
+    const onPageHide = () => persistCheckpoint('pagehide');
+    document.addEventListener('visibilitychange', flushNow);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', flushNow);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [persistCheckpoint]);
 
   /**
    * Cleanup all audio on component unmount
@@ -1037,60 +1163,37 @@ export default function AdventureEngine() {
         // When entering Open World mode without explicit params, attempt to
         // resume from the most recent save for this project. This lets
         // players jump straight back into their adventure from the Dashboard.
-        // ── Helper: find the scene node with the longest path from start ──
-        // Used as a fallback for OW mode when the start node is invalid.
-        // BFS from startNodeId, returns the farthest reachable scene node.
+        // ── Helper: find the LAST, MOST RECENT scene at the end of the LONGEST branch ──
         const findDeepestScene = (proj: typeof projectForPlayer): string | null => {
-          const startId = proj.settings?.startNodeId;
-          if (!startId || !proj.nodes.some(n => n.id === startId)) {
-            // startNodeId itself is invalid — just return the last scene node
-            const scenes = proj.nodes.filter(n => n.type === 'scene');
-            return scenes.length > 0 ? scenes[scenes.length - 1].id : null;
-          }
-          const adjacency = new Map<string, string[]>();
-          for (const edge of proj.edges) {
-            if (!adjacency.has(edge.source)) adjacency.set(edge.source, []);
-            adjacency.get(edge.source)!.push(edge.target);
-          }
-          const visited = new Set<string>();
-          const queue: Array<{ id: string; depth: number }> = [{ id: startId, depth: 0 }];
-          visited.add(startId);
-          let deepest: { id: string; depth: number } | null = null;
-          while (queue.length > 0) {
-            const { id, depth } = queue.shift()!;
-            const node = proj.nodes.find(n => n.id === id);
-            if (node?.type === 'scene' && (!deepest || depth > deepest.depth)) {
-              deepest = { id, depth };
-            }
-            for (const next of adjacency.get(id) || []) {
-              if (!visited.has(next)) { visited.add(next); queue.push({ id: next, depth: depth + 1 }); }
-            }
-          }
-          return deepest?.id || null;
+          const latest = findLongestBranchLatestScene(
+            proj.nodes,
+            proj.edges,
+            proj.settings?.startNodeId
+          );
+          return latest?.id || null;
         };
 
         // ── Helper: resolve a valid scene node ID with robust fallback ──
         const resolveStartNode = (proj: typeof projectForPlayer, preferredId?: string): string | null => {
-          // 1. Try the preferred ID
           if (preferredId && proj.nodes.some(n => n.id === preferredId)) return preferredId;
-          // 2. Try project's startNodeId
-          const settingsId = proj.settings?.startNodeId;
-          if (settingsId && proj.nodes.some(n => n.id === settingsId)) return settingsId;
-          // 3. Try the deepest scene (for OW mode — continue from farthest point)
           const deepest = findDeepestScene(proj);
           if (deepest) return deepest;
-          // 4. Try first scene node
+          const settingsId = proj.settings?.startNodeId;
+          if (settingsId && proj.nodes.some(n => n.id === settingsId)) return settingsId;
           const firstScene = proj.nodes.find(n => n.type === 'scene');
           if (firstScene) return firstScene.id;
-          // 5. Any node at all
           return proj.nodes[0]?.id || null;
         };
 
         if (startNodeParam && modeParam === 'continue') {
-          // Validate the explicit start node exists
           const validId = resolveStartNode(projectForPlayer, startNodeParam);
           if (validId) {
             continueFromNode(projectForPlayer, validId);
+            // Strip one-shot `?startNode=` from URL & saved route so closing the app
+            // after playing forward NEVER jumps back to this old startNode!
+            const cleanRoute = `${isCowriteMode ? '/cowrite' : ''}/play/${projectId}?openWorld=1`;
+            try { window.history.replaceState(null, '', cleanRoute); } catch {}
+            saveLastRoute(cleanRoute);
           } else {
             setError('No valid scene node found in this project');
             return;
@@ -1099,39 +1202,25 @@ export default function AdventureEngine() {
           const validId = resolveStartNode(projectForPlayer, startNodeParam);
           if (validId) {
             startGameFromNode(projectForPlayer, validId);
+            const cleanRoute = `${isCowriteMode ? '/cowrite' : ''}/play/${projectId}?openWorld=1`;
+            try { window.history.replaceState(null, '', cleanRoute); } catch {}
+            saveLastRoute(cleanRoute);
           } else {
             setError('No valid scene node found in this project');
             return;
           }
         } else if (openWorldParam && !startNodeParam) {
-          // OW mode: try auto-resume from save, then deepest scene, then start
-          const { saveSlots } = usePlayerStore.getState();
-          const projectSaves = saveSlots
-            .filter(s => s.gameState.projectId === projectId)
-            .sort((a, b) => b.savedAt - a.savedAt);
-
-          if (projectSaves.length > 0) {
-            const latestSave = projectSaves[0];
-            const resumeNodeId = latestSave.gameState.currentNodeId;
-            const validId = resolveStartNode(projectForPlayer, resumeNodeId);
-            if (validId) {
-              console.log(`[AdventureEngine] OW auto-resume: node ${validId}`);
-              continueFromNode(projectForPlayer, validId);
-            } else {
-              setError('No valid scene node found in this project');
-              return;
-            }
+          // OW mode: ALWAYS resume at the LAST, MOST RECENT scene on the longest branch
+          // (using saved variables if an autosave exists) so reopening the app NEVER
+          // loses scenes or jumps back to Scene 1!
+          const deepestId = findDeepestScene(projectForPlayer);
+          const validId = resolveStartNode(projectForPlayer, deepestId || undefined);
+          if (validId) {
+            console.log(`[AdventureEngine] OW auto-resume at longest-branch latest scene: ${validId}`);
+            continueFromNode(projectForPlayer, validId);
           } else {
-            // No saves — start from the deepest scene (longest path from start)
-            const deepestId = findDeepestScene(projectForPlayer);
-            const validId = resolveStartNode(projectForPlayer, deepestId || undefined);
-            if (validId) {
-              console.log(`[AdventureEngine] OW mode: starting from deepest scene ${validId}`);
-              startGameFromNode(projectForPlayer, validId);
-            } else {
-              setError('No valid scene node found in this project');
-              return;
-            }
+            setError('No valid scene node found in this project');
+            return;
           }
         } else {
           startGame(projectForPlayer);
@@ -1872,9 +1961,11 @@ export default function AdventureEngine() {
         targetHandle: 'input',
       };
 
-      // Add the new node and edge to the project store
+      // Add the new node and edge to the project store (guard against self-loops)
       projStore.addNode(newNode);
-      projStore.addEdge(newEdge);
+      if (sourceNodeId && sourceNodeId !== newNodeId) {
+        projStore.addEdge(newEdge);
+      }
 
       // Store context strings in transient store (NOT on the node) to prevent
       // O(N²) memory growth. Only the most recent 5 entries are kept.
@@ -2014,7 +2105,9 @@ export default function AdventureEngine() {
         }
 
         if (nodeInfo) {
-          console.log(`[AdventureEngine] OW scene ready — node ${nodeInfo.nodeId} pre-created, waiting for user click`);
+          console.log(`[AdventureEngine] OW scene ready — node ${nodeInfo.nodeId} pre-created, saving checkpoint immediately!`);
+          // CONTINUOUS SAVE #1: Persist scene text + graph edge immediately on generation!
+          persistCheckpoint('ow-text-ready');
         } else {
           console.error('[AdventureEngine] OW scene ready but node creation FAILED');
         }
@@ -2026,7 +2119,7 @@ export default function AdventureEngine() {
       },
       // onImageReady — image arrives in background after scene is already ready.
       (imageDataUrl) => {
-        console.log('[AdventureEngine] OW background image ready');
+        console.log('[AdventureEngine] OW background image ready — persisting immediately');
         const unsuppressImg = suppressHistoryRecording();
         // Update the pending result
         setOwPendingResult((prev) =>
@@ -2064,10 +2157,12 @@ export default function AdventureEngine() {
           }
         }
         unsuppressImg();
+        // CONTINUOUS SAVE #2: Immediately persist the newly generated scene image to IndexedDB, Vault & Server!
+        persistCheckpoint('ow-image-ready');
       },
       // onMusicReady — music found from BM25 search, assign to current/pending scene
       (musicDataUrl, musicMeta) => {
-        console.log(`[AdventureEngine] OW music ready: "${musicMeta.title}"`);
+        console.log(`[AdventureEngine] OW music ready: "${musicMeta.title}" — persisting immediately`);
         const unsuppressMusic = suppressHistoryRecording();
         // Update the pending result with music
         setOwPendingResult((prev) =>
@@ -2105,6 +2200,8 @@ export default function AdventureEngine() {
           }
         }
         unsuppressMusic();
+        // CONTINUOUS SAVE #3: Persist newly downloaded background music!
+        persistCheckpoint('ow-music-ready');
       },
       currentImage,
       // onEntityImageReady — called when a missing entity reference image is generated
@@ -2115,6 +2212,7 @@ export default function AdventureEngine() {
         const unsuppressEntity = suppressHistoryRecording();
         useProjectStore.getState().updateEntity(entityId, { referenceImage: imageDataUrl });
         unsuppressEntity();
+        persistCheckpoint('ow-entity-image-ready');
       },
       // userUploadedImages — images the player attached to their action input.
       // Passed through to the AI so it can see them and optionally assign them
@@ -2214,6 +2312,16 @@ export default function AdventureEngine() {
       setOwStreamText('');
       setOwStatuses([]);
       owPendingNodeRef.current = null;
+
+      // Immediately update autosave & clean route so killing/closing app returns straight here!
+      const cleanRoute = `${isCowriteMode ? '/cowrite' : ''}/play/${projectId}?openWorld=1`;
+      saveLastRoute(cleanRoute);
+      try {
+        if (window.location.search.includes('startNode=')) {
+          window.history.replaceState(null, '', cleanRoute);
+        }
+      } catch {}
+      autosave().catch(() => {});
 
       console.log(`[AdventureEngine] OW scene transition complete: ${newNodeId}`);
       logHeap('After OW scene transition');

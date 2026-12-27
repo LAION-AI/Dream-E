@@ -28,6 +28,8 @@ import {
   Sparkles,
   Smartphone,
   ShieldCheck,
+  Music,
+  VolumeX,
 } from 'lucide-react';
 import { authFetch } from '@services/authService';
 import {
@@ -38,6 +40,7 @@ import {
   vaultClear,
 } from '@services/nativeBridge';
 import { useImageGenStore } from '@/stores/useImageGenStore';
+import { usePlayerStore } from '@/stores/usePlayerStore';
 
 interface AntigravityModel {
   id: string;
@@ -96,6 +99,9 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const [serverAddrInput, setServerAddrInput] = useState(() => getServerUrl());
   const [nativeVaultInfo, setNativeVaultInfo] = useState<{ count: number; totalBytes: number } | null>(null);
   const nativeMode = isNativeApp();
+  const playerPrefs = usePlayerStore((s) => s.preferences);
+  const updatePlayerPrefs = usePlayerStore((s) => s.updatePreferences);
+  const musicEnabled = playerPrefs.musicEnabled ?? true;
 
   useEffect(() => {
     if (isOpen && nativeMode) {
@@ -228,76 +234,153 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
     : ['Zephyr', 'Kore', 'Fenrir', 'Puck', 'Aoede', 'Charon', 'Leda', 'Orus', 'Sulafat', 'Achird'];
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title="AI, Image, Voice (TTS) & Mic (ASR) Settings" size="lg">
-      <div className="space-y-5 p-1 max-h-[75vh] overflow-y-auto">
+    <Modal isOpen={isOpen} onClose={onClose} title="Audio, AI, Image & Voice Settings" size="lg">
+      <div className="space-y-5 p-1 max-h-[78vh] overflow-y-auto touch-pan-y" style={{ WebkitOverflowScrolling: 'touch' }}>
+        {error && (
+          <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 text-xs">
+            {error}
+          </div>
+        )}
+        {saveMsg && (
+          <div className="p-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs">
+            {saveMsg}
+          </div>
+        )}
+
+        {/* Audio & Background Music Controls — Always Instant (even offline!) */}
+        <section className="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/30 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {musicEnabled ? (
+                <Music size={16} className="text-emerald-300" />
+              ) : (
+                <VolumeX size={16} className="text-gray-400" />
+              )}
+              <div>
+                <h3 className="text-sm font-semibold text-white">Audio &amp; Background Music</h3>
+                <p className="text-[11px] text-gray-400">
+                  Auto-matched RPG ambient music &amp; narration volume levels
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => updatePlayerPrefs({ musicEnabled: !musicEnabled })}
+              className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors border ${
+                musicEnabled
+                  ? 'bg-emerald-600/80 border-emerald-400/50 text-white'
+                  : 'bg-white/10 border-white/15 text-gray-300'
+              }`}
+            >
+              {musicEnabled ? 'Music ON' : 'Music OFF'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+            <div>
+              <div className="flex items-center justify-between text-xs text-gray-300 mb-1">
+                <span>Music Volume</span>
+                <span className="font-mono text-emerald-300">{Math.round(playerPrefs.musicVolume * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(playerPrefs.musicVolume * 100)}
+                disabled={!musicEnabled}
+                onChange={(e) => updatePlayerPrefs({ musicVolume: Number(e.target.value) / 100 })}
+                className="w-full accent-emerald-400 disabled:opacity-40"
+              />
+            </div>
+            <div>
+              <div className="flex items-center justify-between text-xs text-gray-300 mb-1">
+                <span>Voice / TTS Volume</span>
+                <span className="font-mono text-sky-300">{Math.round(playerPrefs.voiceVolume * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(playerPrefs.voiceVolume * 100)}
+                onChange={(e) => updatePlayerPrefs({ voiceVolume: Number(e.target.value) / 100 })}
+                className="w-full accent-sky-400"
+              />
+            </div>
+            <div>
+              <div className="flex items-center justify-between text-xs text-gray-300 mb-1">
+                <span>Master Volume</span>
+                <span className="font-mono text-purple-300">{Math.round(playerPrefs.masterVolume * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(playerPrefs.masterVolume * 100)}
+                onChange={(e) => updatePlayerPrefs({ masterVolume: Number(e.target.value) / 100 })}
+                className="w-full accent-purple-400"
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Mobile App Server & Private Offline Vault Info — Always Instant (even offline!) */}
+        {nativeMode && (
+          <section className="p-3.5 rounded-xl bg-indigo-950/35 border border-indigo-500/35 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Smartphone size={16} className="text-indigo-300" />
+                <h3 className="text-sm font-semibold text-white">Android App &amp; Private Offline Vault</h3>
+              </div>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-900/50 text-emerald-300 border border-emerald-700/50">
+                <ShieldCheck size={11} />
+                Hidden from Gallery
+              </span>
+            </div>
+            <p className="text-xs text-gray-300">
+              {nativeVaultInfo
+                ? `${nativeVaultInfo.count} compressed private media file(s) stored locally (${(nativeVaultInfo.totalBytes / 1048576).toFixed(1)} MB) inside app-private vault.`
+                : 'Private app-only storage active.'}
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={serverAddrInput}
+                onChange={(e) => setServerAddrInput(e.target.value)}
+                placeholder="http://203.0.113.10:8895"
+                className="flex-1 bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const cleaned = setServerUrl(serverAddrInput);
+                  setServerAddrInput(cleaned);
+                  setSaveMsg(`Server address updated to ${cleaned || '(default)'}.`);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-xs font-medium"
+              >
+                Update Server
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  vaultClear();
+                  setNativeVaultInfo(vaultStats());
+                  setSaveMsg('Private offline vault cleared. Assets will re-cache on demand.');
+                }}
+                className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-gray-300 text-xs"
+              >
+                Clear Vault
+              </button>
+            </div>
+          </section>
+        )}
+
         {loading ? (
-          <div className="flex items-center justify-center py-12">
-            <Loader2 className="w-7 h-7 text-purple-400 animate-spin" />
+          <div className="flex items-center justify-center py-8">
+            <Loader2 className="w-6 h-6 text-purple-400 animate-spin" />
           </div>
         ) : (
           <>
-            {error && (
-              <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 text-xs">
-                {error}
-              </div>
-            )}
-            {saveMsg && (
-              <div className="p-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs">
-                {saveMsg}
-              </div>
-            )}
-
-            {/* Mobile App Server & Private Offline Vault Info */}
-            {nativeMode && (
-              <section className="p-3.5 rounded-xl bg-indigo-950/35 border border-indigo-500/35 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Smartphone size={16} className="text-indigo-300" />
-                    <h3 className="text-sm font-semibold text-white">Android App &amp; Private Offline Vault</h3>
-                  </div>
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-900/50 text-emerald-300 border border-emerald-700/50">
-                    <ShieldCheck size={11} />
-                    Hidden from Gallery
-                  </span>
-                </div>
-                <p className="text-xs text-gray-300">
-                  {nativeVaultInfo
-                    ? `${nativeVaultInfo.count} compressed private media file(s) stored locally (${(nativeVaultInfo.totalBytes / 1048576).toFixed(1)} MB) inside app-private vault.`
-                    : 'Private app-only storage active.'}
-                </p>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={serverAddrInput}
-                    onChange={(e) => setServerAddrInput(e.target.value)}
-                    placeholder="http://203.0.113.10:8895"
-                    className="flex-1 bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cleaned = setServerUrl(serverAddrInput);
-                      setServerAddrInput(cleaned);
-                      setSaveMsg(`Server address updated to ${cleaned || '(default)'}.`);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-xs font-medium"
-                  >
-                    Update Server
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      vaultClear();
-                      setNativeVaultInfo(vaultStats());
-                      setSaveMsg('Private offline vault cleared. Assets will re-cache on demand.');
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-gray-300 text-xs"
-                  >
-                    Clear Vault
-                  </button>
-                </div>
-              </section>
-            )}
 
             {/* Antigravity Subscription Banner */}
             <div className="p-3 rounded-xl bg-purple-950/30 border border-purple-500/30 flex items-center justify-between gap-3">

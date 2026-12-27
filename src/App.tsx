@@ -253,7 +253,14 @@ function RoutePersistence() {
     }
     // Wait until initial resume check has run so "/" doesn't overwrite a saved play route
     if (!didResumeRef.current && isNativeApp()) return;
-    saveLastRoute(full);
+    // CRITICAL: Never persist stale `?startNode=...&mode=...` on `/play/:id` routes!
+    // Otherwise playing 5 new scenes after branching from an earlier node and reopening
+    // the app would jump backwards to that old `startNode` instead of the latest scene!
+    let normalized = full;
+    if (location.pathname.startsWith('/play/') && location.search.includes('startNode=')) {
+      normalized = `${location.pathname}?openWorld=1`;
+    }
+    saveLastRoute(normalized);
   }, [isAuthenticated, location.pathname, location.search]);
 
   return null;

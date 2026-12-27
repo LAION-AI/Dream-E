@@ -125,6 +125,7 @@ import Toolbar from './Toolbar';
 import Inspector from '../inspector/Inspector';
 import CanvasTabBar from './CanvasTabBar';
 import StateChangeCanvas from '@components/canvas/StateChangeCanvas';
+import { findLongestBranchLatestScene } from '@/utils/graphDepth';
 
 /**
  * NODE TYPES REGISTRY
@@ -605,46 +606,7 @@ function EditorInner() {
    */
   const findDeepestSceneNode = useCallback((proj: { nodes: any[]; edges: any[]; settings: any } | null) => {
     if (!proj || proj.nodes.length === 0) return null;
-    const sceneNodes = proj.nodes.filter(n => n.type === 'scene');
-    if (sceneNodes.length === 0) return null;
-
-    const startNodeId = proj.settings?.startNodeId;
-    if (startNodeId && proj.nodes.some(n => n.id === startNodeId)) {
-      const adj = new Map<string, string[]>();
-      for (const edge of proj.edges) {
-        if (!adj.has(edge.source)) adj.set(edge.source, []);
-        adj.get(edge.source)!.push(edge.target);
-      }
-
-      const visited = new Set<string>([startNodeId]);
-      const queue: { id: string; depth: number }[] = [{ id: startNodeId, depth: 0 }];
-      let deepestScene: { id: string; depth: number } | null = null;
-
-      while (queue.length > 0) {
-        const { id, depth } = queue.shift()!;
-        const node = proj.nodes.find(n => n.id === id);
-        if (node && node.type === 'scene') {
-          if (!deepestScene || depth >= deepestScene.depth) {
-            deepestScene = { id, depth };
-          }
-        }
-        const neighbors = adj.get(id) || [];
-        for (const next of neighbors) {
-          if (!visited.has(next)) {
-            visited.add(next);
-            queue.push({ id: next, depth: depth + 1 });
-          }
-        }
-      }
-
-      if (deepestScene) {
-        const found = proj.nodes.find(n => n.id === deepestScene!.id);
-        if (found) return found;
-      }
-    }
-
-    // Fallback: always return the latest scene node in the project
-    return sceneNodes[sceneNodes.length - 1];
+    return findLongestBranchLatestScene(proj.nodes, proj.edges, proj.settings?.startNodeId);
   }, []);
 
   /**
@@ -682,15 +644,17 @@ function EditorInner() {
     if (!projectNodes || projectNodes.length === 0 || nodes.length === 0) return;
 
     const { focusNodeId, setFocusNodeId } = useEditorStore.getState();
+    const proj = useProjectStore.getState().currentProject;
+    const latestNode = findDeepestSceneNode(proj) || null;
 
-    let targetNode = focusNodeId
-      ? projectNodes.find(n => n.id === focusNodeId)
-      : null;
-
-    if (!targetNode) {
-      const proj = useProjectStore.getState().currentProject;
-      targetNode = findDeepestSceneNode(proj) || null;
-    }
+    // Always prefer the last, most recent scene at the end of the longest branch.
+    // Only honor focusNodeId if it points to a non-root branch scene (not stale scene 1 when deeper scenes exist).
+    const startId = proj?.settings?.startNodeId;
+    const explicitNode = focusNodeId ? projectNodes.find(n => n.id === focusNodeId) : null;
+    const targetNode =
+      explicitNode && (explicitNode.id !== startId || !latestNode || latestNode.id === startId)
+        ? explicitNode
+        : latestNode;
 
     if (!targetNode) return;
 

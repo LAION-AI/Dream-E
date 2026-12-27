@@ -187,3 +187,101 @@ export function groupNodesByDepth(
 
   return sorted;
 }
+
+/**
+ * Finds the LAST, MOST RECENT SCENE NODE at the END OF THE LONGEST BRANCH
+ * starting from `startNodeId` (ignoring self-loops and cycles cleanly).
+ *
+ * Rules:
+ *   1. Traverses all directed edges from `startNodeId` (skipping self-loops
+ *      and cycles on the current path) to compute the LONGEST simple scene
+ *      depth reachable for every scene node.
+ *   2. Picks the scene node with the MAXIMUM depth (longest branch).
+ *   3. Breaks ties by the highest array index in `nodes` (most recently created).
+ *   4. Falls back cleanly to the last scene node in `nodes` if `startNodeId`
+ *      is missing or if newer scenes exist outside the start component.
+ */
+export function findLongestBranchLatestScene(
+  nodes: StoryNode[],
+  edges: StoryEdge[],
+  startNodeId?: string
+): StoryNode | null {
+  const sceneNodes = nodes.filter((n) => n.type === 'scene');
+  if (sceneNodes.length === 0) return null;
+
+  const indexMap = new Map<string, number>();
+  const nodeById = new Map<string, StoryNode>();
+  nodes.forEach((n, idx) => {
+    indexMap.set(n.id, idx);
+    nodeById.set(n.id, n);
+  });
+
+  // Pick a valid start root: explicit startNodeId, or a scene with in-degree 0, or first scene
+  let rootId = startNodeId && nodeById.has(startNodeId) ? startNodeId : '';
+  if (!rootId) {
+    const targets = new Set(edges.filter((e) => e.source !== e.target).map((e) => e.target));
+    const rootCandidate = sceneNodes.find((n) => !targets.has(n.id));
+    rootId = rootCandidate ? rootCandidate.id : sceneNodes[0].id;
+  }
+
+  // Build deduplicated outgoing adjacency list (strip self-loops)
+  const adj = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (!edge.source || !edge.target || edge.source === edge.target) continue;
+    let list = adj.get(edge.source);
+    if (!list) {
+      list = [];
+      adj.set(edge.source, list);
+    }
+    if (!list.includes(edge.target)) list.push(edge.target);
+  }
+
+  // Compute longest scene depth per reachable node (bounded DFS with path-cycle guard)
+  const maxDepth = new Map<string, number>();
+  const onPath = new Set<string>();
+  let stepsVisited = 0;
+  const MAX_DFS_STEPS = 50_000;
+
+  const dfs = (id: string, depth: number) => {
+    if (++stepsVisited > MAX_DFS_STEPS) return;
+    const prev = maxDepth.get(id);
+    if (prev !== undefined && depth <= prev) return;
+    maxDepth.set(id, depth);
+
+    onPath.add(id);
+    const neighbors = adj.get(id) || [];
+    for (const next of neighbors) {
+      if (onPath.has(next)) continue;
+      const nextNode = nodeById.get(next);
+      if (!nextNode) continue;
+      const step = nextNode.type === 'scene' ? 1 : 0;
+      dfs(next, depth + step);
+    }
+    onPath.delete(id);
+  };
+
+  dfs(rootId, 0);
+
+  let bestNode: StoryNode | null = null;
+  let bestDepth = -1;
+  let bestIndex = -1;
+
+  for (const node of sceneNodes) {
+    const d = maxDepth.get(node.id);
+    if (d === undefined) continue;
+    const idx = indexMap.get(node.id) ?? 0;
+    if (d > bestDepth || (d === bestDepth && idx > bestIndex)) {
+      bestDepth = d;
+      bestIndex = idx;
+      bestNode = node;
+    }
+  }
+
+  // If the very last scene node in `nodes` was disconnected from startNodeId, prefer it
+  // if bestDepth <= 0 (meaning start had no outgoing edges).
+  if (!bestNode || (bestDepth === 0 && sceneNodes.length > 1)) {
+    return sceneNodes[sceneNodes.length - 1];
+  }
+
+  return bestNode;
+}

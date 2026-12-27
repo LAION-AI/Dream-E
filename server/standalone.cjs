@@ -53,22 +53,35 @@ app.use((req, res, next) => {
 const apiApp = createServerApp();
 app.use('/api/v2', apiApp);
 
-// Proxy /api/music/* → local RPG Music BM25 server
-app.use('/api/music', express.json({ limit: '2mb' }), async (req, res) => {
+// Proxy /api/music/* → local RPG Music BM25 server (supports Range streaming for MP3 audio!)
+app.use('/api/music', async (req, res) => {
   try {
     const targetPath = `/api${req.url}`;
     const targetUrl = `${MUSIC_SERVER_URL}${targetPath}`;
-    const fetchOpts = {
-      method: req.method,
-      headers: { 'Content-Type': 'application/json' },
-    };
-    if (req.method !== 'GET' && req.method !== 'HEAD' && req.body && Object.keys(req.body).length > 0) {
-      fetchOpts.body = JSON.stringify(req.body);
+    const headers = {};
+    if (req.headers.range) headers['Range'] = req.headers.range;
+    const fetchOpts = { method: req.method, headers };
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      // Read raw JSON body cleanly without interfering with GET/HEAD binary streaming
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const rawBody = Buffer.concat(chunks);
+      if (rawBody.length > 0) {
+        headers['Content-Type'] = req.headers['content-type'] || 'application/json';
+        fetchOpts.body = rawBody;
+      }
     }
+
     const upstream = await fetch(targetUrl, fetchOpts);
     res.status(upstream.status);
-    const ct = upstream.headers.get('content-type');
-    if (ct) res.setHeader('Content-Type', ct);
+    for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+      const val = upstream.headers.get(h);
+      if (val) res.setHeader(h, val);
+    }
+    if (req.method === 'HEAD') {
+      return res.end();
+    }
     const buf = Buffer.from(await upstream.arrayBuffer());
     res.send(buf);
   } catch (err) {

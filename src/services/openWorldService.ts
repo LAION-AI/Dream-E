@@ -449,12 +449,12 @@ const MUSIC_API_BASE = '/api/music';
  * Search the BM25 music database for a track matching the query,
  * download the audio, and return it as a data URL with metadata.
  */
-async function searchAndAssignMusic(
+export async function searchAndAssignMusic(
   query: string,
-  onStatus: (status: OpenWorldStatus) => void
+  onStatus?: (status: OpenWorldStatus) => void
 ): Promise<{ dataUrl: string; metadata: { row_id: number; title: string; duration?: number } } | undefined> {
   const musicFnStart = Date.now();
-  onStatus({ phase: 'searching_music', detail: `Searching music: "${query}"...` });
+  onStatus?.({ phase: 'searching_music', detail: `Searching music: "${query}"...` });
 
   try {
     // Step 1: Search the BM25 server
@@ -483,50 +483,58 @@ async function searchAndAssignMusic(
     // Pick the top result
     const topResult = searchData.results[0];
     const rowId = topResult.row_id as number;
+    let trackTitle = (topResult.title as string) || query;
+    let trackDuration = (topResult.duration_seconds ?? topResult.duration) as number | undefined;
 
-    onStatus({ phase: 'searching_music', detail: `Found: "${topResult.title}" — downloading...` });
+    onStatus?.({ phase: 'searching_music', detail: `Found: "${trackTitle}" — downloading...` });
 
-    // Step 2: Get track metadata (includes audio URL)
-    const trackRes = await fetch(resolveApiUrl(`${MUSIC_API_BASE}/track/${rowId}`));
-    if (!trackRes.ok) {
-      console.warn('[OpenWorld] Track metadata fetch failed:', trackRes.status);
-      return undefined;
-    }
-    const trackMeta = await trackRes.json();
-    const audioUrl = trackMeta.audio_url as string;
-    if (!audioUrl) {
-      console.warn('[OpenWorld] Track has no audio URL');
-      return undefined;
-    }
-
-    // Step 3: Download audio and create a blob URL directly.
-    // MEMORY OPTIMIZATION: Previously we converted the entire audio file to
-    // a base64 data URL string, causing a ~3x V8 heap spike (N bytes file →
-    // ~3.3N bytes of temporary strings during conversion). Now we keep the
-    // binary data in native blob storage (outside V8 heap) by creating a
-    // blob URL directly. The blobCache's registerBlob() ensures that
-    // rehydrateForSave() can convert it back to base64 when saving to IndexedDB.
-    const audioRes = await fetch(resolveApiUrl(audioUrl));
+    // Step 2: Resolve audio stream URL.
+    // The local RPG Music BM25 server streams directly at `/api/music/audio/:rowId`.
+    // Fall back to legacy `/api/music/track/:rowId` metadata endpoint if `/audio/:rowId` 404s.
+    let audioRes = await fetch(resolveApiUrl(`${MUSIC_API_BASE}/audio/${rowId}`));
     if (!audioRes.ok) {
-      console.warn('[OpenWorld] Audio download failed:', audioRes.status);
-      return undefined;
+      const trackRes = await fetch(resolveApiUrl(`${MUSIC_API_BASE}/track/${rowId}`));
+      if (!trackRes.ok) {
+        console.warn('[OpenWorld] Track audio fetch failed:', audioRes.status, trackRes.status);
+        return undefined;
+      }
+      const trackMeta = await trackRes.json();
+      const audioUrl = trackMeta.audio_url as string;
+      if (!audioUrl) {
+        console.warn('[OpenWorld] Track has no audio URL');
+        return undefined;
+      }
+      if (trackMeta.title) trackTitle = trackMeta.title;
+      if (trackMeta.duration) trackDuration = trackMeta.duration;
+      audioRes = await fetch(resolveApiUrl(audioUrl));
+      if (!audioRes.ok) {
+        console.warn('[OpenWorld] Audio download failed:', audioRes.status);
+        return undefined;
+      }
     }
 
     const blob = await audioRes.blob();
-    const blobUrl = URL.createObjectURL(blob);
+    if (!blob || blob.size < 1024) {
+      console.warn('[OpenWorld] Downloaded music blob too small:', blob?.size);
+      return undefined;
+    }
+    const audioBlob = blob.type && blob.type.startsWith('audio/')
+      ? blob
+      : new Blob([blob], { type: 'audio/mpeg' });
+    const blobUrl = URL.createObjectURL(audioBlob);
     // Register in blobCache so rehydrateForSave can convert back to base64 for persistence
-    registerBlob(blobUrl, blob);
+    registerBlob(blobUrl, audioBlob);
 
     const musicFnMs = Date.now() - musicFnStart;
-    console.log(`[OpenWorld] Music ready in ${musicFnMs}ms: "${trackMeta.title}" (${Math.round(blob.size / 1024)}KB) — stored as blob URL`);
-    onStatus({ phase: 'searching_music', detail: `Music ready: "${trackMeta.title}" (${musicFnMs}ms)` });
+    console.log(`[OpenWorld] Music ready in ${musicFnMs}ms: "${trackTitle}" (${Math.round(audioBlob.size / 1024)}KB) — stored as blob URL`);
+    onStatus?.({ phase: 'searching_music', detail: `Music ready: "${trackTitle}" (${musicFnMs}ms)` });
 
     return {
       dataUrl: blobUrl,
       metadata: {
         row_id: rowId,
-        title: trackMeta.title as string,
-        duration: trackMeta.duration as number | undefined,
+        title: trackTitle,
+        duration: trackDuration,
       },
     };
   } catch (err) {
