@@ -356,6 +356,8 @@ async function generateImage(
           mode: 'scene',
           referenceImages,
           previousSceneImage: previousSceneImage || undefined,
+          providerOverride: settings.provider || undefined,
+          modelOverride: settings.provider === 'gemini' ? (settings.geminiImageModel || settings.model || undefined) : (settings.model || undefined),
         }),
       });
 
@@ -1067,6 +1069,8 @@ export function generateOpenWorldScene(
                     height: 1024,
                     mode: entity.category === 'character' ? 'portrait' : 'scene',
                     referenceImages: refImgsForPortrait,
+                    providerOverride: imgSettings.provider || undefined,
+                    modelOverride: imgSettings.provider === 'gemini' ? (imgSettings.geminiImageModel || imgSettings.model || undefined) : (imgSettings.model || undefined),
                   }),
                 });
 

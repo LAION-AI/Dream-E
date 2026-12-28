@@ -39,7 +39,12 @@ import {
   vaultStats,
   vaultClear,
 } from '@services/nativeBridge';
-import { useImageGenStore } from '@/stores/useImageGenStore';
+import {
+  useImageGenStore,
+  IMAGE_MODEL_PRESETS,
+  DEFAULT_IMAGE_STYLE,
+  type ImageGenProvider,
+} from '@/stores/useImageGenStore';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import { GEMINI_VOICE_CATALOG, DEFAULT_NARRATOR_VOICE } from '@/utils/geminiVoices';
 import { previewGeminiVoice } from '@/services/ttsService';
@@ -85,18 +90,24 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Editable fields
+  // Editable fields — initialize image provider/model/style from local persisted store so
+  // the user can ALWAYS pick & persist their image model immediately in the APK (even offline!)
+  const storeImageProvider = useImageGenStore((s) => s.provider);
+  const storeImageModel = useImageGenStore((s) => s.model);
+  const storeDefaultImageStyle = useImageGenStore((s) => s.defaultImageStyle);
+  const updateImageSettings = useImageGenStore((s) => s.updateSettings);
+
   const [llmProvider, setLlmProvider] = useState('antigravity');
   const [llmModel, setLlmModel] = useState('gemini-helium-medium');
-  const [imageProvider, setImageProvider] = useState('antigravity');
-  const [imageModel, setImageModel] = useState('nano-banana-3');
+  const [imageProvider, setImageProvider] = useState<string>(storeImageProvider || 'openrouter');
+  const [imageModel, setImageModel] = useState<string>(storeImageModel || 'google/gemini-3.1-flash-lite-image');
   const [ttsProvider, setTtsProvider] = useState('openrouter');
   const [ttsModel, setTtsModel] = useState('google/gemini-3.8-flash-lite-tts');
   const [ttsVoice, setTtsVoice] = useState(DEFAULT_NARRATOR_VOICE);
   const [previewingVoice, setPreviewingVoice] = useState(false);
   const [asrProvider, setAsrProvider] = useState('openrouter');
   const [asrModel, setAsrModel] = useState('google/gemini-3.1-flash-lite');
-  const [defaultImageStyle, setDefaultImageStyle] = useState('');
+  const [defaultImageStyle, setDefaultImageStyle] = useState(storeDefaultImageStyle || DEFAULT_IMAGE_STYLE);
   const [openrouterKeyInput, setOpenrouterKeyInput] = useState('');
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
   const [serverAddrInput, setServerAddrInput] = useState(() => getServerUrl());
@@ -136,14 +147,16 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
           setConfig(data);
           setLlmProvider(data.llmProvider);
           setLlmModel(data.llmModel);
-          setImageProvider(data.imageProvider);
-          setImageModel(data.imageModel);
+          // Respect user's locally selected image model if already chosen; otherwise use server default
+          const curStore = useImageGenStore.getState();
+          setImageProvider(curStore.provider || data.imageProvider);
+          setImageModel(curStore.model || data.imageModel);
           setTtsProvider(data.ttsProvider);
           setTtsModel(data.ttsModel);
-          setTtsVoice(data.ttsVoice);
+          setTtsVoice(curStore.tts.voice || data.ttsVoice);
           setAsrProvider(data.asrProvider);
           setAsrModel(data.asrModel);
-          setDefaultImageStyle(data.defaultImageStyle || '');
+          setDefaultImageStyle(curStore.defaultImageStyle || data.defaultImageStyle || DEFAULT_IMAGE_STYLE);
         }
         if (!cancelled && meRes.ok) {
           const meData = await meRes.json();
@@ -165,6 +178,11 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
     setError(null);
     setSaveMsg(null);
     try {
+      // ALWAYS persist locally on device/APK immediately so every image & voice call uses it right away!
+      updateImageSettings({
+        provider: imageProvider as ImageGenProvider,
+        model: imageModel,
+      });
       updateTTS({ voice: ttsVoice, model: ttsModel });
       setStoreImageStyle(defaultImageStyle);
 
@@ -326,6 +344,121 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
           </div>
         </section>
 
+        {/* Fast Image Generation Model & 35mm Cinema Bokeh Style — ALWAYS Interactive (works immediately in APK!) */}
+        <section className="p-3.5 rounded-xl bg-blue-950/25 border border-blue-500/35 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Image size={16} className="text-blue-300" />
+              <div>
+                <h3 className="text-sm font-semibold text-white">Image Generation Model &amp; Style</h3>
+                <p className="text-[11px] text-gray-400">
+                  Switch Nano Banana model instantly — applies to scenes, portraits &amp; style sheets
+                </p>
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-blue-900/50 text-blue-200 border border-blue-600/50">
+              {IMAGE_MODEL_PRESETS.find((p) => p.provider === imageProvider && p.model === imageModel)?.badge || imageProvider}
+            </span>
+          </div>
+
+          {/* 1-Tap Preset Selector */}
+          <div>
+            <label className="block text-xs text-gray-300 mb-1">Quick Model Picker</label>
+            <select
+              value={
+                IMAGE_MODEL_PRESETS.some((p) => p.provider === imageProvider && p.model === imageModel)
+                  ? `${imageProvider}:${imageModel}`
+                  : '__custom__'
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                const preset = IMAGE_MODEL_PRESETS.find((p) => p.id === val);
+                if (preset) {
+                  setImageProvider(preset.provider);
+                  setImageModel(preset.model);
+                  updateImageSettings({ provider: preset.provider, model: preset.model });
+                  setSaveMsg(`Switched image model to ${preset.label} (${preset.badge}).`);
+                }
+              }}
+              className="w-full bg-editor-surface border border-blue-500/40 rounded-lg px-2.5 py-2 text-xs text-white font-medium"
+            >
+              {IMAGE_MODEL_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label} — {p.badge}
+                </option>
+              ))}
+              {!IMAGE_MODEL_PRESETS.some((p) => p.provider === imageProvider && p.model === imageModel) && (
+                <option value="__custom__">Custom: {imageProvider} / {imageModel}</option>
+              )}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Provider</label>
+              <select
+                value={imageProvider}
+                onChange={(e) => {
+                  const p = e.target.value as ImageGenProvider;
+                  const nextModel =
+                    p === 'openrouter' ? 'google/gemini-3.1-flash-lite-image'
+                      : p === 'antigravity' ? 'nano-banana-3'
+                        : 'gemini-3.1-flash-image-preview';
+                  setImageProvider(p);
+                  setImageModel(nextModel);
+                  updateImageSettings({ provider: p, model: nextModel });
+                }}
+                className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+              >
+                <option value="openrouter">OpenRouter (Fastest ~3–5s)</option>
+                <option value="antigravity">Antigravity Subscription (Free)</option>
+                <option value="gemini">Google Gemini API (Direct)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-gray-400 mb-1">Model ID</label>
+              <input
+                type="text"
+                value={imageModel}
+                onChange={(e) => {
+                  setImageModel(e.target.value);
+                  updateImageSettings({ provider: imageProvider as ImageGenProvider, model: e.target.value });
+                }}
+                className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                placeholder="google/gemini-3.1-flash-lite-image"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[11px] text-gray-400">Default Visual Style Prompt (35mm Bokeh)</label>
+              <button
+                type="button"
+                onClick={() => {
+                  setDefaultImageStyle(DEFAULT_IMAGE_STYLE);
+                  setStoreImageStyle(DEFAULT_IMAGE_STYLE);
+                  setSaveMsg('Reset visual style to 35mm Cinema Bokeh default.');
+                }}
+                className="text-[10px] text-blue-300 hover:text-blue-200 underline"
+              >
+                Reset to 35mm Bokeh Default
+              </button>
+            </div>
+            <textarea
+              rows={2}
+              value={defaultImageStyle}
+              onChange={(e) => {
+                setDefaultImageStyle(e.target.value);
+                setStoreImageStyle(e.target.value);
+              }}
+              className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white leading-relaxed"
+              placeholder="35mm theatrical cinema still with creamy bokeh..."
+            />
+          </div>
+        </section>
+
         {/* Mobile App Server & Private Offline Vault Info — Always Instant (even offline!) */}
         {nativeMode && (
           <section className="p-3.5 rounded-xl bg-indigo-950/35 border border-indigo-500/35 space-y-2.5">
@@ -459,73 +592,16 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
               </div>
             </section>
 
-            {/* 2. Image Generation */}
-            <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
+            {/* 2. Server-Synced Image Status (picker is always accessible above) */}
+            <section className="space-y-1.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <Image size={16} className="text-blue-400" />
-                  <h3 className="text-sm font-semibold text-white">Scene, Portrait &amp; Style Sheet Images</h3>
+                  <Image size={15} className="text-blue-400" />
+                  <span className="text-xs font-medium text-gray-200">
+                    Active Image Model: <span className="font-mono text-blue-300">{imageModel}</span> ({imageProvider})
+                  </span>
                 </div>
                 <StatusBadge active={!!config?.hasImageKey} label={config?.hasImageKey ? 'Ready' : 'No Key'} />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-gray-400 mb-1">Provider</label>
-                  <select
-                    value={imageProvider}
-                    disabled={!isAdmin}
-                    onChange={(e) => {
-                      const p = e.target.value;
-                      setImageProvider(p);
-                      if (p === 'antigravity') setImageModel('nano-banana-3');
-                      else if (p === 'openrouter') setImageModel('google/gemini-3.1-flash-lite-image');
-                      else if (p === 'gemini') setImageModel('gemini-3.1-flash-image-preview');
-                    }}
-                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
-                  >
-                    <option value="openrouter">OpenRouter (Nano Banana 2 Lite ~3s / Nano Banana 3 ~5s)</option>
-                    <option value="antigravity">Antigravity Subscription (Nano Banana 3 — Free)</option>
-                    <option value="gemini">Google Gemini API (Direct)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs text-gray-400 mb-1">Model</label>
-                  {imageProvider === 'openrouter' ? (
-                    <select
-                      value={imageModel}
-                      disabled={!isAdmin}
-                      onChange={(e) => setImageModel(e.target.value)}
-                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
-                    >
-                      <option value="google/gemini-3.1-flash-lite-image">Nano Banana 2 Lite — Ultra Fast (~3s)</option>
-                      <option value="google/gemini-nano-banana-3">Nano Banana 3 — Fast + Max Fidelity (~5s)</option>
-                      <option value="google/gemini-3.1-flash-image">Nano Banana 2 (Gemini 3.1 Flash Image)</option>
-                      <option value="google/gemini-3-pro-image">Nano Banana Pro (High Detail)</option>
-                      <option value="google/gemini-2.5-flash-image">Nano Banana 1 (Classic Fast)</option>
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      value={imageModel}
-                      disabled={!isAdmin}
-                      onChange={(e) => setImageModel(e.target.value)}
-                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white font-mono"
-                    />
-                  )}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs text-gray-400 mb-1">Default Visual Style</label>
-                <input
-                  type="text"
-                  value={defaultImageStyle}
-                  onChange={(e) => setDefaultImageStyle(e.target.value)}
-                  className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
-                  placeholder="cinematic film still, natural lighting..."
-                />
               </div>
             </section>
 

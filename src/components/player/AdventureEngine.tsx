@@ -2700,6 +2700,8 @@ export default function AdventureEngine() {
                   height: isChar ? 1024 : 768,
                   mode: isChar ? 'portrait' : 'scene',
                   referenceImages,
+                  providerOverride: settings.provider || undefined,
+                  modelOverride: settings.provider === 'gemini' ? (settings.geminiImageModel || settings.model || undefined) : (settings.model || undefined),
                 }),
               });
               if (res.ok) {

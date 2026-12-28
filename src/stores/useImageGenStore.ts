@@ -185,10 +185,73 @@ export interface AISettingsStore extends ImageGenSettings {
 // DEFAULTS
 // =============================================================================
 
+export const DEFAULT_IMAGE_STYLE =
+  'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa with 50mm f/1.4 anamorphic prime lens, strong creamy 35mm movie bokeh effect with softly defocused background, glowing out-of-focus specular bokeh light orbs and subtle optical halation, razor-sharp focus on subjects, Kodak Vision3 film grain, rich motivated cinematic lighting, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic';
+
+export interface ImageModelPreset {
+  id: string;
+  provider: ImageGenProvider;
+  model: string;
+  label: string;
+  badge: string;
+}
+
+export const IMAGE_MODEL_PRESETS: ImageModelPreset[] = [
+  {
+    id: 'openrouter:google/gemini-3.1-flash-lite-image',
+    provider: 'openrouter',
+    model: 'google/gemini-3.1-flash-lite-image',
+    label: 'Nano Banana 2 Lite (OpenRouter)',
+    badge: 'Ultra Fast ~3s',
+  },
+  {
+    id: 'openrouter:google/gemini-nano-banana-3',
+    provider: 'openrouter',
+    model: 'google/gemini-nano-banana-3',
+    label: 'Nano Banana 3 (OpenRouter)',
+    badge: 'Fast ~5s · Max Fidelity',
+  },
+  {
+    id: 'openrouter:google/gemini-3.1-flash-image',
+    provider: 'openrouter',
+    model: 'google/gemini-3.1-flash-image',
+    label: 'Nano Banana 2 (OpenRouter)',
+    badge: 'Balanced ~5s',
+  },
+  {
+    id: 'openrouter:google/gemini-3-pro-image',
+    provider: 'openrouter',
+    model: 'google/gemini-3-pro-image',
+    label: 'Nano Banana Pro (OpenRouter)',
+    badge: 'High Detail',
+  },
+  {
+    id: 'openrouter:google/gemini-2.5-flash-image',
+    provider: 'openrouter',
+    model: 'google/gemini-2.5-flash-image',
+    label: 'Nano Banana 1 (OpenRouter)',
+    badge: 'Classic Fast',
+  },
+  {
+    id: 'antigravity:nano-banana-3',
+    provider: 'antigravity',
+    model: 'nano-banana-3',
+    label: 'Nano Banana 3 (Antigravity Subscription)',
+    badge: 'Free via Subscription',
+  },
+  {
+    id: 'gemini:gemini-3.1-flash-image-preview',
+    provider: 'gemini',
+    model: 'gemini-3.1-flash-image-preview',
+    label: 'Gemini 3.1 Flash Image (Direct API)',
+    badge: 'Gemini Key',
+  },
+];
+
 const DEFAULT_IMAGE_SETTINGS: ImageGenSettings = {
-  provider: 'antigravity',
+  provider: 'openrouter',
   apiKey: '',
-  model: 'nano-banana-3',
+  model: 'google/gemini-3.1-flash-lite-image',
   endpoint: '',
 };
 
@@ -291,7 +354,7 @@ Your output is a single valid JSON object streamed LIVE to the player. **To deli
 
 ### 3. VISUALS, ENTITIES & AUDIO (EMIT RIGHT AFTER choices):
 - **imagePrompt** (REQUIRED): Detailed visual caption describing EXACTLY what is visible on screen in this moment for the right-screen scene renderer. MUST follow these strict visual craft rules:
-  - **ULTRA-PHOTOREALISTIC CINEMA STILL**: Always write as a real 35mm theatrical movie still (ARRI Alexa / Kodak Vision3 film, motivated practical & cinematic lighting, natural lens bokeh, authentic skin texture & fine film grain — NEVER anime, cartoon, painting, or airbrushed CGI).
+  - **ULTRA-PHOTOREALISTIC 35MM CINEMA STILL WITH MOVIE BOKEH**: Always write as a real 35mm theatrical movie still shot on ARRI Alexa with fast cinema prime glass (50mm/85mm f/1.4 anamorphic), strong creamy 35mm movie bokeh effect with softly defocused background, glowing out-of-focus specular bokeh light orbs, razor-sharp focus on foreground subjects, motivated practical & cinematic lighting, authentic skin texture, and fine Kodak Vision3 film grain — NEVER anime, cartoon, painting, or airbrushed CGI.
   - **POLARIZED ATTRACTIVENESS CASTING (NO BLAND AVERAGES)**: Never default to generic average faces!
     - For characters described as attractive, striking, beautiful, or handsome: render them **strikingly, memorably attractive — slightly more alluring, photogenic, and magnetic than real life** (captivating bone structure, expressive eyes, flattering silhouette, effortless screen presence) while remaining 100% photorealistic and candid (real skin texture, zero plastic gloss).
     - For characters described as plain, rough, worn, sleazy, or unattractive: render them **noticeably less conventionally pretty and unflinchingly real** (weathered skin, sharper asymmetries, heavy/tired features, unpolished everyday grit) so the visual cast has authentic, polarized cinema contrast instead of uniform averages.
@@ -421,7 +484,7 @@ export const useImageGenStore = create<AISettingsStore>()(
       providerPreset: 'antigravity' as ProviderPreset,
       googleApiKey: '',
       geminiImageModel: 'gemini-3.1-flash-image-preview',
-      defaultImageStyle: 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic',
+      defaultImageStyle: DEFAULT_IMAGE_STYLE,
       tts: { ...DEFAULT_TTS },
       writer: { ...DEFAULT_WRITER },
       asr: { ...DEFAULT_ASR },
@@ -523,7 +586,7 @@ export const useImageGenStore = create<AISettingsStore>()(
           providerPreset: 'antigravity' as ProviderPreset,
           googleApiKey: '',
           geminiImageModel: 'gemini-3.1-flash-image-preview',
-          defaultImageStyle: 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic',
+          defaultImageStyle: DEFAULT_IMAGE_STYLE,
           tts: { ...DEFAULT_TTS },
           writer: { ...DEFAULT_WRITER },
           asr: { ...DEFAULT_ASR },
@@ -531,8 +594,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 14: Stream-first JSON key order (hiddenAntiClicheReasoning #1 -> sceneText #2) for instant token streaming & early TTS without quality loss.
-      version: 14,
+      // Version 15: Fast Nano Banana 2 Lite default (user-selectable in APK Settings) + 35mm cinema movie bokeh default style.
+      version: 15,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -645,6 +708,14 @@ export const useImageGenStore = create<AISettingsStore>()(
           if (persisted?.writer) {
             persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
             persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
+          }
+        }
+        if (version < 15) {
+          persisted.provider = 'openrouter';
+          persisted.model = 'google/gemini-3.1-flash-lite-image';
+          persisted.defaultImageStyle = DEFAULT_IMAGE_STYLE;
+          if (persisted?.writer) {
+            persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
           }
         }
         return persisted;

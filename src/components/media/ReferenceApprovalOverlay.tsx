@@ -200,6 +200,7 @@ export default function ReferenceApprovalOverlay({
           ? 'portrait'
           : 'scene';
 
+      const imgStore = useImageGenStore.getState();
       const res = await authFetch('/api/v2/ai/generate-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -209,6 +210,8 @@ export default function ReferenceApprovalOverlay({
           height: targetStage === 'stylesheet' ? 720 : item.category === 'character' ? 1024 : 768,
           mode,
           referenceImages,
+          providerOverride: imgStore.provider || undefined,
+          modelOverride: imgStore.provider === 'gemini' ? (imgStore.geminiImageModel || imgStore.model || undefined) : (imgStore.model || undefined),
         }),
       });
 

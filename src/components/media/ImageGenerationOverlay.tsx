@@ -217,6 +217,8 @@ export default function ImageGenerationOverlay({
         height,
         provider: store.provider,
         model: store.provider === 'gemini' ? store.geminiImageModel : store.model,
+        providerOverride: store.provider || undefined,
+        modelOverride: store.provider === 'gemini' ? (store.geminiImageModel || store.model || undefined) : (store.model || undefined),
         apiKey: store.provider === 'gemini' ? store.googleApiKey : store.apiKey,
         endpoint: store.endpoint,
         defaultStyle: store.defaultImageStyle,

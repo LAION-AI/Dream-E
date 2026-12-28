@@ -147,7 +147,7 @@ function resolveRuntimeConfig(db) {
   const asrApiKey = cfg.asr_api_key || (asrProvider === 'openrouter' ? openrouterKey : geminiKey);
 
   const defaultImageStyle = cfg.default_image_style
-    || 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa, Kodak Vision3 film grain, rich motivated cinematic lighting, shallow anamorphic depth of field, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic';
+    || 'ultra-photorealistic 35mm theatrical cinema still shot on ARRI Alexa with 50mm f/1.4 anamorphic prime lens, strong creamy 35mm movie bokeh effect with softly defocused background, glowing out-of-focus specular bokeh light orbs and subtle optical halation, razor-sharp focus on subjects, Kodak Vision3 film grain, rich motivated cinematic lighting, authentic skin texture and raw candid realism — never cartoon, anime, CGI, or airbrushed plastic';
 
   return {
     hasAgy,
