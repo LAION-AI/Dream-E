@@ -117,10 +117,10 @@ function resolveRuntimeConfig(db) {
         : openrouterKey || geminiKey
   );
 
-  const imageProvider = cfg.image_provider || process.env.DREAME_IMAGE_PROVIDER || (hasAgy ? 'antigravity' : (openrouterKey ? 'openrouter' : 'gemini'));
+  const imageProvider = cfg.image_provider || process.env.DREAME_IMAGE_PROVIDER || (openrouterKey ? 'openrouter' : (hasAgy ? 'antigravity' : 'gemini'));
   const imageModel = cfg.image_model || process.env.DREAME_IMAGE_MODEL || (
     imageProvider === 'antigravity' ? 'nano-banana-3'
-      : imageProvider === 'openrouter' ? 'google/gemini-2.5-flash-image-preview'
+      : imageProvider === 'openrouter' ? 'google/gemini-3.1-flash-lite-image'
         : 'gemini-3.1-flash-image-preview'
   );
   const imageEndpoint = cfg.image_endpoint || (
@@ -263,6 +263,50 @@ async function transcodeToWavBase64(audioBase64, mimeType = 'audio/webm') {
   }
 }
 
+/**
+ * Compact oversized reference images (>220KB) down to max 896px JPEG in-memory
+ * via ffmpeg pipe:0 -> pipe:1 so multi-character scene requests upload 10-30x
+ * faster and encode in fewer vision tokens without losing facial likeness.
+ */
+function compactRefDataUrl(dataUrl, maxDim = 896) {
+  return new Promise((resolve) => {
+    if (!dataUrl || typeof dataUrl !== 'string' || dataUrl.length < 300_000) {
+      return resolve(dataUrl);
+    }
+    const m = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/.exec(dataUrl);
+    if (!m) return resolve(dataUrl);
+    const inBuf = Buffer.from(m[2], 'base64');
+    const ff = spawn(FFMPEG_BIN, [
+      '-hide_banner', '-loglevel', 'error',
+      '-i', 'pipe:0',
+      '-vf', `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`,
+      '-frames:v', '1',
+      '-q:v', '4',
+      '-f', 'image2pipe',
+      '-vcodec', 'mjpeg',
+      'pipe:1',
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    const timer = setTimeout(() => {
+      try { ff.kill('SIGKILL'); } catch {}
+      resolve(dataUrl);
+    }, 6_000);
+    ff.stdout.on('data', (d) => out.push(d));
+    ff.on('error', () => { clearTimeout(timer); resolve(dataUrl); });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      const buf = Buffer.concat(out);
+      if (code === 0 && buf.length > 1024 && buf.length < inBuf.length) {
+        resolve(`data:image/jpeg;base64,${buf.toString('base64')}`);
+      } else {
+        resolve(dataUrl);
+      }
+    });
+    ff.stdin.on('error', () => {});
+    ff.stdin.end(inBuf);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // POST /generate-image — Image Generation (Scenes, Portraits, Style Sheets)
 // ---------------------------------------------------------------------------
@@ -317,19 +361,40 @@ router.post('/generate-image', async (req, res) => {
       }
     }
 
-    const prevSceneDataUrl = (typeof previousSceneImage === 'string' && previousSceneImage.startsWith('data:image/'))
+    const rawPrevSceneDataUrl = (typeof previousSceneImage === 'string' && previousSceneImage.startsWith('data:image/'))
       ? previousSceneImage
       : null;
 
+    // Compact oversized reference images + previous scene image in PARALLEL (shaves seconds off upload & vision encoding)
+    const [compactedRefs, prevSceneDataUrl] = await Promise.all([
+      Promise.all(
+        normalizedRefs.map(async (ref) => ({
+          label: ref.label,
+          dataUrl: await compactRefDataUrl(ref.dataUrl, 896),
+        }))
+      ),
+      rawPrevSceneDataUrl ? compactRefDataUrl(rawPrevSceneDataUrl, 896) : Promise.resolve(null),
+    ]);
+
+    const effAspect = aspectRatio || (
+      mode === 'stylesheet' ? '16:9'
+        : mode === 'portrait' ? '3:4'
+          : Math.abs(width - height) < 64 ? '1:1'
+            : width > height ? '16:9' : '9:16'
+    );
+
     let dataUrl;
+    let effectiveProvider = provider;
+    let effectiveModel = model;
+    const imgGenStart = Date.now();
 
     if (provider === 'antigravity') {
       const result = await agyGenerateImage({
         prompt,
         width,
         height,
-        aspect: aspectRatio,
-        refs: normalizedRefs,
+        aspect: effAspect,
+        refs: compactedRefs,
         previousSceneImage: prevSceneDataUrl,
         mode,
         model: model || 'nano-banana-3',
@@ -341,47 +406,72 @@ router.post('/generate-image', async (req, res) => {
       if (!key) {
         return res.status(503).json({ error: 'OpenRouter API key not configured for image generation.' });
       }
-      const orModel = model.includes('/') ? model : 'google/gemini-2.5-flash-image-preview';
+      const orModel = model && model.includes('/') ? model : 'google/gemini-3.1-flash-lite-image';
+      effectiveModel = orModel;
       const contentParts = [];
-      for (const ref of normalizedRefs) {
+      for (const ref of compactedRefs) {
         contentParts.push({ type: 'text', text: `[${ref.label}]` });
         contentParts.push({ type: 'image_url', image_url: { url: ref.dataUrl } });
       }
       if (prevSceneDataUrl) {
-        contentParts.push({ type: 'text', text: '[Previous Scene Image — keep visual continuity]' });
+        contentParts.push({ type: 'text', text: '[Previous Scene Image — keep visual continuity of location, lighting & framing]' });
         contentParts.push({ type: 'image_url', image_url: { url: prevSceneDataUrl } });
       }
       const modePrefix = mode === 'stylesheet'
-        ? 'Generate a 4-view full-body video game character turnaround reference sheet (front, three-quarter, side, back) on a neutral studio background matching the reference portrait exactly: '
-        : 'Generate a high-quality image matching all provided character/object/location reference images: ';
+        ? 'Generate an ultra-photorealistic 4-view full-body studio casting turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background matching the reference portrait face, hair, body build, and outfit exactly: '
+        : compactedRefs.length > 0
+          ? 'Generate an ultra-photorealistic cinema still strictly matching the faces, hairstyles, builds, outfits, objects, and location from the labeled reference image(s) above: '
+          : 'Generate an ultra-photorealistic cinema still: ';
       contentParts.push({ type: 'text', text: `${modePrefix}${prompt}` });
 
-      const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${key}`,
-          'HTTP-Referer': 'https://dream-e.local',
-          'X-Title': 'Dream-E',
-        },
-        body: JSON.stringify({
-          model: orModel,
-          modalities: ['image', 'text'],
-          messages: [{ role: 'user', content: contentParts }],
-        }),
-      });
-      if (!orRes.ok) {
-        const errText = await orRes.text();
-        return res.status(502).json({ error: `OpenRouter image error (${orRes.status}): ${errText.slice(0, 300)}` });
+      try {
+        const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${key}`,
+            'HTTP-Referer': 'https://dream-e.local',
+            'X-Title': 'Dream-E',
+          },
+          body: JSON.stringify({
+            model: orModel,
+            modalities: ['image', 'text'],
+            image_config: { aspect_ratio: effAspect },
+            messages: [{ role: 'user', content: contentParts }],
+          }),
+        });
+        if (!orRes.ok) {
+          const errText = await orRes.text();
+          throw new Error(`OpenRouter image error (${orRes.status}): ${errText.slice(0, 300)}`);
+        }
+        const orData = await orRes.json();
+        const msg = orData.choices?.[0]?.message;
+        const imgUrl = msg?.images?.[0]?.image_url?.url
+          || (Array.isArray(msg?.content) ? msg.content.find((p) => p.type === 'image_url')?.image_url?.url : null);
+        if (!imgUrl) {
+          throw new Error('OpenRouter returned no image.');
+        }
+        dataUrl = imgUrl;
+      } catch (orErr) {
+        if (agyAvailable()) {
+          console.warn(`[AI:image] OpenRouter (${orModel}) failed (${orErr.message}), falling back to Antigravity Nano Banana 3...`);
+          const fb = await agyGenerateImage({
+            prompt,
+            width,
+            height,
+            aspect: effAspect,
+            refs: compactedRefs,
+            previousSceneImage: prevSceneDataUrl,
+            mode,
+            model: 'nano-banana-3',
+          });
+          dataUrl = fb.dataUrl;
+          effectiveProvider = 'antigravity';
+          effectiveModel = 'nano-banana-3';
+        } else {
+          return res.status(502).json({ error: orErr.message });
+        }
       }
-      const orData = await orRes.json();
-      const msg = orData.choices?.[0]?.message;
-      const imgUrl = msg?.images?.[0]?.image_url?.url
-        || (Array.isArray(msg?.content) ? msg.content.find((p) => p.type === 'image_url')?.image_url?.url : null);
-      if (!imgUrl) {
-        return res.status(502).json({ error: 'OpenRouter returned no image.' });
-      }
-      dataUrl = imgUrl;
 
     } else if (provider === 'gemini') {
       const key = rt.geminiKey || apiKey;
@@ -392,7 +482,7 @@ router.post('/generate-image', async (req, res) => {
       const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${key}`;
 
       const contentParts = [];
-      for (const ref of normalizedRefs) {
+      for (const ref of compactedRefs) {
         const m = ref.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
         if (m) {
           contentParts.push({ text: `[${ref.label}]` });
@@ -409,17 +499,11 @@ router.post('/generate-image', async (req, res) => {
 
       const modePrefix = mode === 'stylesheet'
         ? 'Generate a 4-view full-body video game character turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background, clearly showing face, hairstyle, body build, proportions, and full outfit, matching the reference portrait exactly: '
-        : normalizedRefs.length > 0
+        : compactedRefs.length > 0
           ? `IMPORTANT: Closely match the physical features, face, body build, clothing, hair, and style of the reference image(s) above. Generate the new scene image: `
           : 'Generate an image: ';
       contentParts.push({ text: `${modePrefix}${prompt}` });
 
-      const effAspect = aspectRatio || (
-        mode === 'stylesheet' ? '16:9'
-          : mode === 'portrait' ? '3:4'
-            : Math.abs(width - height) < 64 ? '1:1'
-              : width > height ? '16:9' : '9:16'
-      );
       const imageSize = (width <= 768 && height <= 768 && mode !== 'stylesheet') ? '1K' : '2K';
 
       const geminiRes = await fetch(geminiUrl, {
@@ -450,8 +534,6 @@ router.post('/generate-image', async (req, res) => {
     } else if (provider === 'openai-compatible' || provider === 'hyprlab') {
       if (!apiKey) return res.status(503).json({ error: 'Image API key not configured.' });
       const apiUrl = `${endpoint.replace(/\/+$/, '')}/images/generations`;
-      const isSquare = Math.abs(width - height) < 64;
-      const effAspect = aspectRatio || (isSquare ? '1:1' : (width > height ? '16:9' : '9:16'));
       const imgBody = (model.includes('flux') || model.includes('nano-banana') || model.includes('imagen'))
         ? {
             model,
@@ -460,7 +542,7 @@ router.post('/generate-image', async (req, res) => {
             resolution: (width >= 1024 || height >= 1024) ? '2 MP' : '1 MP',
             response_format: 'b64_json',
             output_format: 'png',
-            ...(normalizedRefs.length > 0 ? { input_images: normalizedRefs.slice(0, 3).map((r) => r.dataUrl) } : {}),
+            ...(compactedRefs.length > 0 ? { input_images: compactedRefs.slice(0, 3).map((r) => r.dataUrl) } : {}),
           }
         : { model, prompt, size: `${width}x${height}`, n: 1, response_format: 'b64_json' };
 
@@ -489,9 +571,10 @@ router.post('/generate-image', async (req, res) => {
       return res.status(400).json({ error: `Unsupported image provider: ${provider}` });
     }
 
-    await logUsage(userId, 'image', provider, model, { imageCount: 1 });
-    console.log(`[AI:image] Done. Provider=${provider}, Model=${model}, Mode=${mode}, Refs=${normalizedRefs.length}, PrevScene=${!!prevSceneDataUrl}`);
-    res.json({ dataUrl, imageUrl: dataUrl, provider, model });
+    const imgGenMs = Date.now() - imgGenStart;
+    await logUsage(userId, 'image', effectiveProvider, effectiveModel, { imageCount: 1 });
+    console.log(`[AI:image] Done in ${imgGenMs}ms. Provider=${effectiveProvider}, Model=${effectiveModel}, Mode=${mode}, Aspect=${effAspect}, Refs=${compactedRefs.length}, PrevScene=${!!prevSceneDataUrl}`);
+    res.json({ dataUrl, imageUrl: dataUrl, provider: effectiveProvider, model: effectiveModel, durationMs: imgGenMs });
   } catch (err) {
     console.error('[AI:image] Error:', err);
     res.status(500).json({ error: err.message || 'Image generation failed' });
@@ -724,11 +807,16 @@ router.post('/open-world', async (req, res) => {
           requireJson: true,
           attachedImages: userUploadedImages || [],
           signal: abortController.signal,
+          onDelta: (delta) => {
+            if (!aborted && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ type: 'text', text: delta })}\n\n`);
+            }
+          },
         });
         fullResponse = result.content;
         tokensIn = result.usage.tokensIn;
         tokensOut = result.usage.tokensOut;
-        if (!aborted && !res.writableEnded) {
+        if (!result.streamed && !aborted && !res.writableEnded) {
           res.write(`data: ${JSON.stringify({ type: 'text', text: fullResponse })}\n\n`);
         }
       } finally {

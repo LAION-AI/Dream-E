@@ -548,9 +548,68 @@ export async function searchAndAssignMusic(
 // =============================================================================
 
 /**
+ * Incrementally extract and decode a top-level JSON string field (e.g. "sceneText"
+ * or "replyText") from a partial streaming JSON buffer.
+ * Handles JSON escape sequences (\n, \", \\, \t, \uXXXX) cleanly without flickering
+ * on incomplete trailing escapes.
+ */
+function extractStreamingJsonString(
+  rawJson: string,
+  fieldName: string
+): { value: string; complete: boolean } | null {
+  const keyRe = new RegExp(`"${fieldName}"\\s*:\\s*"`);
+  const match = keyRe.exec(rawJson);
+  if (!match) return null;
+
+  let i = match.index + match[0].length;
+  let out = '';
+  let complete = false;
+
+  while (i < rawJson.length) {
+    const ch = rawJson[i];
+    if (ch === '\\') {
+      if (i + 1 >= rawJson.length) break; // wait for next chunk
+      const esc = rawJson[i + 1];
+      if (esc === 'n') { out += '\n'; i += 2; }
+      else if (esc === 'r') { out += '\r'; i += 2; }
+      else if (esc === 't') { out += '\t'; i += 2; }
+      else if (esc === '"') { out += '"'; i += 2; }
+      else if (esc === '\\') { out += '\\'; i += 2; }
+      else if (esc === '/') { out += '/'; i += 2; }
+      else if (esc === 'b') { out += '\b'; i += 2; }
+      else if (esc === 'f') { out += '\f'; i += 2; }
+      else if (esc === 'u') {
+        if (i + 5 >= rawJson.length) break; // wait for remaining hex digits
+        const hex = rawJson.slice(i + 2, i + 6);
+        const code = parseInt(hex, 16);
+        if (!Number.isNaN(code)) out += String.fromCharCode(code);
+        i += 6;
+      } else {
+        out += esc;
+        i += 2;
+      }
+    } else if (ch === '"') {
+      complete = true;
+      break;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+
+  return {
+    value: out.replace(/\s*\[entity_[^\]]+\]/g, ''),
+    complete,
+  };
+}
+
+/**
  * Send the context to the open-world endpoint and stream back the response.
  * Now sends separate systemPrompt + userMessage along with writer provider config.
  * Optionally includes entity reference images for Gemini multimodal context.
+ * When `extractField` is provided (e.g. "sceneText" or "replyText"), incrementally
+ * extracts and streams that decoded JSON string live to `onTextDelta` and fires
+ * `onFieldComplete` the instant the closing quote arrives (allowing early TTS!).
  */
 async function streamOpenWorldResponse(
   systemPrompt: string,
@@ -558,7 +617,9 @@ async function streamOpenWorldResponse(
   signal: AbortSignal,
   onTextDelta: (text: string) => void,
   entityRefImages: Array<{ entityId: string; entityName: string; base64: string }> = [],
-  userUploadedImages: Array<{ base64: string; label: string }> = []
+  userUploadedImages: Array<{ base64: string; label: string }> = [],
+  extractField?: string,
+  onFieldComplete?: (completedText: string) => void
 ): Promise<string> {
   // Use the server-side /api/v2/ai/open-world endpoint which reads
   // LLM config (provider, model, API key) from admin_config.
@@ -585,6 +646,8 @@ async function streamOpenWorldResponse(
   const decoder = new TextDecoder();
   let fullText = '';
   let buffer = '';
+  let lastExtracted = '';
+  let fieldCompleted = false;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -604,10 +667,19 @@ async function streamOpenWorldResponse(
       }
       if (parsed.type === 'text') {
         fullText += parsed.text;
-        // With structured JSON output, we don't stream text to the UI.
-        // The full JSON is parsed after completion.
-        // For legacy marker format, we could stream, but it's simpler
-        // and avoids the "text in old scene" bug to just accumulate.
+        if (extractField) {
+          const extracted = extractStreamingJsonString(fullText, extractField);
+          if (extracted) {
+            if (extracted.value !== lastExtracted) {
+              lastExtracted = extracted.value;
+              onTextDelta(extracted.value);
+            }
+            if (extracted.complete && !fieldCompleted && extracted.value.trim().length > 0) {
+              fieldCompleted = true;
+              onFieldComplete?.(extracted.value);
+            }
+          }
+        }
       } else if (parsed.type === 'error') {
         throw new Error(parsed.error);
       } else if (parsed.type === 'done') {
@@ -641,7 +713,9 @@ export function generateOpenWorldScene(
   currentSceneImage?: string,
   onEntityImageReady?: (entityId: string, imageDataUrl: string) => void,
   /** User-uploaded images attached to the player's action (for reference image assignment) */
-  userUploadedImages?: Array<{ base64: string; label: string }>
+  userUploadedImages?: Array<{ base64: string; label: string }>,
+  /** Fired the moment "sceneText" finishes streaming (while metadata JSON is still completing) — triggers early TTS! */
+  onSceneTextComplete?: (sceneText: string) => void
 ): () => void {
   const controller = new AbortController();
 
@@ -738,14 +812,17 @@ export function generateOpenWorldScene(
       let streamError: Error | null = null;
       for (let streamAttempt = 1; streamAttempt <= 2; streamAttempt++) {
         try {
+          if (streamAttempt > 1) onTextDelta('');
           fullText = await streamOpenWorldResponse(
             context.systemPrompt,
             context.userMessage,
             controller.signal,
             onTextDelta,
             writerRefImages,
-        userUploadedImages || []
-      );
+            userUploadedImages || [],
+            'sceneText',
+            onSceneTextComplete
+          );
           streamError = null;
           break; // Success
         } catch (err) {
@@ -873,6 +950,26 @@ export function generateOpenWorldScene(
         characterMindStates: metadata.characterMindStates,
         curiosityFacts: metadata.curiosityFacts,
       });
+
+      // ── Step 4.2: Kick off music search IMMEDIATELY in parallel ────
+      // Runs concurrently with Step 4.5 (entity portraits) & Step 5 (scene image)
+      // instead of waiting for portraits & ref-image resolution!
+      if (metadata.musicQuery) {
+        const musicStart = Date.now();
+        searchAndAssignMusic(metadata.musicQuery, onStatus).then((result) => {
+          const musicMs = Date.now() - musicStart;
+          if (result && onMusicReady) {
+            onStatus({ phase: 'searching_music', detail: `Music found: "${result.metadata.title}" (${musicMs}ms)` });
+            console.log(`[OpenWorld] Music found in ${musicMs}ms: "${result.metadata.title}"`);
+            onMusicReady(result.dataUrl, result.metadata);
+          } else {
+            console.log(`[OpenWorld] No music match (${musicMs}ms)`);
+          }
+        }).catch((err) => {
+          const musicMs = Date.now() - musicStart;
+          console.warn(`[OpenWorld] Background music search failed after ${musicMs}ms:`, err);
+        });
+      }
 
       // ── Step 4.5: Generate missing entity reference images ──────
       // Before generating the scene image, check if any entities in this scene
@@ -1117,25 +1214,31 @@ export function generateOpenWorldScene(
           return null;
         };
 
-        const refImages: LabeledReferenceImage[] = [];
-        for (const item of rawLabeledRefs) {
-          const dataUrl = await resolveToDataUrl(item.src);
-          if (dataUrl) {
-            refImages.push({ dataUrl, label: item.label });
-          } else {
-            console.warn(`[OpenWorld] Ref image skipped (unresolvable): ${item.label}`);
-          }
-        }
-
-        // Optional previous scene image for seamless visual continuity
-        // Only send when AI explicitly marked usePreviousSceneImage=true AND current image is not /dreamroom.jpg
-        let prevSceneBase64: string | null = null;
+        // Resolve ALL entity reference images + optional previous scene image in PARALLEL
         const isDreamRoomStart = currentSceneImage?.includes('dreamroom');
-        if (metadata.usePreviousSceneImage === true && currentSceneImage && !isDreamRoomStart) {
-          prevSceneBase64 = await resolveToDataUrl(currentSceneImage);
-          if (prevSceneBase64) {
-            console.log('[OpenWorld] Including previous scene image for visual continuity');
-          }
+        const shouldSendPrev = metadata.usePreviousSceneImage === true && !!currentSceneImage && !isDreamRoomStart;
+
+        const [resolvedRefs, prevSceneBase64] = await Promise.all([
+          Promise.all(
+            rawLabeledRefs.map(async (item) => {
+              const dataUrl = await resolveToDataUrl(item.src);
+              if (!dataUrl) {
+                console.warn(`[OpenWorld] Ref image skipped (unresolvable): ${item.label}`);
+                return null;
+              }
+              return { dataUrl, label: item.label };
+            })
+          ),
+          shouldSendPrev && currentSceneImage
+            ? resolveToDataUrl(currentSceneImage)
+            : Promise.resolve(null),
+        ]);
+
+        const refImages: LabeledReferenceImage[] = resolvedRefs.filter(
+          (r): r is LabeledReferenceImage => r !== null
+        );
+        if (prevSceneBase64) {
+          console.log('[OpenWorld] Including previous scene image for visual continuity');
         }
 
         const imgStart = Date.now();
@@ -1160,25 +1263,6 @@ export function generateOpenWorldScene(
         }).catch((err) => {
           const imgMs = Date.now() - imgStart;
           console.warn(`[OpenWorld] Background image gen failed after ${(imgMs / 1000).toFixed(1)}s:`, err);
-        });
-      }
-
-      // ── Step 6: Search and assign music in background ─────────────
-      // Only search when the AI provides a musicQuery (mood/location changed)
-      if (metadata.musicQuery) {
-        const musicStart = Date.now();
-        searchAndAssignMusic(metadata.musicQuery, onStatus).then((result) => {
-          const musicMs = Date.now() - musicStart;
-          if (result && onMusicReady) {
-            onStatus({ phase: 'searching_music', detail: `Music found: "${result.metadata.title}" (${musicMs}ms)` });
-            console.log(`[OpenWorld] Step 6: Music found in ${musicMs}ms: "${result.metadata.title}"`);
-            onMusicReady(result.dataUrl, result.metadata);
-          } else {
-            console.log(`[OpenWorld] Step 6: No music match (${musicMs}ms)`);
-          }
-        }).catch((err) => {
-          const musicMs = Date.now() - musicStart;
-          console.warn(`[OpenWorld] Background music search failed after ${musicMs}ms:`, err);
         });
       }
     } catch (err: unknown) {
@@ -1256,7 +1340,11 @@ export async function generateQuickReply(
   session: GameSession,
   currentStoryText: string,
   userMessage: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  callbacks?: {
+    onTextDelta?: (partialReply: string) => void;
+    onReplyTextComplete?: (replyText: string) => void;
+  }
 ): Promise<QuickReplyResult> {
   const currentNode = project.nodes.find((n) => n.id === session.currentNodeId);
   const nodeData = (currentNode?.data || {}) as Record<string, unknown>;
@@ -1282,7 +1370,7 @@ export async function generateQuickReply(
     entityBrief ? `[PRESENT CHARACTERS & CONTEXT]:\n${entityBrief}` : '',
     `[CURRENT SCENE TEXT SO FAR]:\n${currentStoryText.slice(-3500)}`,
     `[PLAYER QUICK ACTION / QUESTION (stay in this scene)]:\n${userMessage}`,
-    `Respond ONLY with the JSON object containing hiddenAntiClicheReasoning, replyText, and choices.`,
+    `Respond ONLY with the JSON object containing hiddenAntiClicheReasoning, replyText, and choices (in that exact key order so replyText streams live).`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1293,7 +1381,11 @@ export async function generateQuickReply(
     QUICK_REPLY_SYSTEM_PROMPT,
     promptBody,
     effectiveSignal,
-    () => {}
+    callbacks?.onTextDelta || (() => {}),
+    [],
+    [],
+    'replyText',
+    callbacks?.onReplyTextComplete
   );
 
   let jsonStr = raw.trim();

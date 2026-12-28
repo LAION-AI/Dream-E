@@ -95,11 +95,12 @@ async function agyCatalog({ force = false } = {}) {
   return cachedCatalog;
 }
 
-function runAgyProcess(args, { cwd, timeoutMs = 240_000, signal = null } = {}) {
+function runAgyProcess(args, { cwd, timeoutMs = 240_000, signal = null, onLine = null } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(AGY_BIN, args, { cwd, env: agyEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     const out = [];
     const err = [];
+    let lineBuf = '';
     let settled = false;
 
     const finish = (fn, val) => {
@@ -137,10 +138,24 @@ function runAgyProcess(args, { cwd, timeoutMs = 240_000, signal = null } = {}) {
       );
     }, timeoutMs);
 
-    child.stdout.on('data', (d) => out.push(d));
+    child.stdout.on('data', (d) => {
+      out.push(d);
+      if (onLine) {
+        lineBuf += d.toString('utf8');
+        const parts = lineBuf.split('\n');
+        lineBuf = parts.pop() || '';
+        for (const line of parts) {
+          if (line.trim()) onLine(line);
+        }
+      }
+    });
     child.stderr.on('data', (d) => err.push(d));
     child.on('error', (e) => finish(reject, e));
     child.on('close', (code) => {
+      if (onLine && lineBuf.trim()) {
+        onLine(lineBuf);
+        lineBuf = '';
+      }
       const stdout = Buffer.concat(out).toString('utf8');
       const stderr = Buffer.concat(err).toString('utf8');
       if (code !== 0) {
@@ -202,6 +217,8 @@ function buildPromptFromMessages(messages, { requireJson = false, stagedImagePat
 
 /**
  * Call an Antigravity LLM (Helium / Hydrogen / Carbon / Neon) via `agy`.
+ * Uses `--output-format stream-json` + warm shared server for live token
+ * streaming (`onDelta`) and lower startup overhead (zero quality loss!).
  */
 async function agyChat(
   messages,
@@ -211,6 +228,7 @@ async function agyChat(
     attachedImages = [],
     timeoutMs = 180_000,
     signal = null,
+    onDelta = null,
   } = {}
 ) {
   if (!agyAvailable()) {
@@ -219,7 +237,6 @@ async function agyChat(
   const started = Date.now();
   const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dreame-agy-'));
   try {
-    // Stage user-uploaded images only (never bloat with entity refs unless explicitly uploaded)
     const stagedImagePaths = [];
     for (let i = 0; i < (attachedImages || []).length; i++) {
       const item = attachedImages[i];
@@ -234,39 +251,75 @@ async function agyChat(
     }
 
     const prompt = buildPromptFromMessages(messages, { requireJson, stagedImagePaths });
-    const args = ['--model', model, '--output-format', 'json', '--disable-slash-commands', '--no-server'];
-
     const needsTools = stagedImagePaths.length > 0 || Buffer.byteLength(prompt, 'utf8') >= 100_000;
-    if (!needsTools) {
-      args.push(`-p=${prompt}`);
-    } else {
-      args.push('--dangerously-skip-permissions');
-      if (Buffer.byteLength(prompt, 'utf8') < 100_000) {
+
+    const buildArgs = (useNoServer) => {
+      const args = ['--model', model, '--output-format', 'stream-json', '--disable-slash-commands'];
+      if (useNoServer) args.push('--no-server');
+      if (!needsTools) {
         args.push(`-p=${prompt}`);
       } else {
-        const promptFile = path.join(sandboxDir, 'prompt.txt');
-        fs.writeFileSync(promptFile, prompt, 'utf8');
-        args.push(
-          `-p=Read the full prompt stored at ${promptFile} using read_file, then respond directly following its <<<SYSTEM>>> instructions and output format.`
-        );
+        args.push('--dangerously-skip-permissions');
+        if (Buffer.byteLength(prompt, 'utf8') < 100_000) {
+          args.push(`-p=${prompt}`);
+        } else {
+          const promptFile = path.join(sandboxDir, 'prompt.txt');
+          fs.writeFileSync(promptFile, prompt, 'utf8');
+          args.push(
+            `-p=Read the full prompt stored at ${promptFile} using read_file, then respond directly following its <<<SYSTEM>>> instructions and output format.`
+          );
+        }
       }
-    }
+      return args;
+    };
 
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 800));
+      let streamedText = '';
+      let finalResultObj = null;
+      let firstTokenMs = null;
+
+      const handleStreamLine = (line) => {
+        try {
+          const ev = JSON.parse(line);
+          if (ev.event === 'step_update' && ev.step_update?.step_type === 'agent_response') {
+            const delta = ev.step_update.text_delta;
+            if (typeof delta === 'string' && delta.length > 0) {
+              if (firstTokenMs === null) firstTokenMs = Date.now() - started;
+              streamedText += delta;
+              if (onDelta) onDelta(delta);
+            }
+          } else if (ev.event === 'result' && ev.result) {
+            finalResultObj = ev.result;
+          }
+        } catch {}
+      };
+
       try {
-        const { stdout } = await runAgyProcess(args, { cwd: sandboxDir, timeoutMs, signal });
-        const data = parseAgyJsonOutput(stdout);
+        // Attempt 0: warm shared server (faster); Attempt 1 fallback: --no-server
+        const args = buildArgs(attempt > 0);
+        const { stdout } = await runAgyProcess(args, {
+          cwd: sandboxDir,
+          timeoutMs,
+          signal,
+          onLine: handleStreamLine,
+        });
+
+        const data = finalResultObj || parseAgyJsonOutput(stdout);
         if (data.status && data.status !== 'SUCCESS') {
           throw new Error(`Antigravity error (${data.status}): ${data.error || data.response || 'unknown'}`);
         }
-        const content = String(data.response || '').trim();
+        const content = String(data.response || streamedText || '').trim();
         if (!content) throw new Error(`Antigravity (${model}) returned an empty response.`);
+
+        // If the backend didn't emit deltas (rare edge case), emit final content once
+        if (!streamedText && onDelta) onDelta(content);
+
         const u = data.usage || {};
         const durationMs = Date.now() - started;
         console.log(
-          `[antigravity:llm] model=${model} duration=${durationMs}ms in=${u.input_tokens || 0} out=${u.output_tokens || 0} chars=${content.length}`
+          `[antigravity:llm] model=${model} ttft=${firstTokenMs ?? durationMs}ms total=${durationMs}ms in=${u.input_tokens || 0} out=${u.output_tokens || 0} chars=${content.length}`
         );
         return {
           content,
@@ -275,14 +328,18 @@ async function agyChat(
             tokensOut: u.output_tokens || Math.ceil(content.length / 4),
           },
           model,
+          streamed: streamedText.length > 0,
         };
       } catch (err) {
         lastErr = err;
         if (err.code === 'ABORTED') throw err;
+        // If already streamed partial text, don't retry and corrupt client stream
+        if (streamedText.length > 0) throw err;
         const msg = String(err.message || '');
-        if (!msg.includes('503') && !msg.includes('UNAVAILABLE') && !msg.includes('overloaded')) {
-          throw err;
+        if (attempt === 0 && (msg.includes('server') || msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('overloaded'))) {
+          continue;
         }
+        throw err;
       }
     }
     throw lastErr || new Error('Antigravity LLM call failed.');
@@ -391,7 +448,8 @@ async function agyGenerateImage({
       if (attempt > 0) await new Promise((r) => setTimeout(r, 2500));
       try {
         const args = [
-          '--model', 'gemini-4-hydrogen-low',
+          '--model', 'gemini-helium-low',
+          '--effort', 'none',
           '--output-format', 'json',
           '--dangerously-skip-permissions',
           '--disable-slash-commands',

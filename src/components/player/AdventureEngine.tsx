@@ -781,9 +781,19 @@ export default function AdventureEngine() {
   const ttsNodeRef = useRef<string | null>(null);  // nodeId that TTS is generating for
   const [ttsState, setTtsState] = useState<'idle' | 'loading' | 'playing' | 'disabled'>('idle');
 
+  // Early TTS + Seamless Streaming Transition refs:
+  // Allow TTS to start the instant "sceneText" finishes streaming (while metadata JSON is still completing)
+  // and bind its finished audio to the newly created scene node once onComplete creates it.
+  const earlyTtsStartedRef = useRef(false);
+  const earlyTtsTargetNodeRef = useRef<string | null>(null);
+  const earlyTtsPendingAudioRef = useRef<string | null>(null);
+  // Set true right before seamlessly advancing into a freshly streamed OW scene so DialogBox
+  // displays it immediately (textSpeed=0) instead of re-typing from char 0!
+  const owJustStreamedRef = useRef(false);
+
   /**
    * Start TTS for given text, targeting a specific scene node.
-   * Can be called before the scene is even displayed (early-start from OW onComplete).
+   * Can be called before the scene is even displayed (early-start when sceneText closes!).
    */
   const startTTS = useCallback((text: string, targetNodeId: string, opts?: { preserveNodeAudio?: boolean }) => {
     const settings = useImageGenStore.getState();
@@ -826,25 +836,36 @@ export default function AdventureEngine() {
       },
       // onAllDone — store final concatenated audio on the scene node (unless quick-reply segment)
       (finalDataUrl) => {
-        console.log(`[TTS] All chunks done (${preserveNodeAudio ? 'quick reply' : targetNodeId})`);
+        const resolvedNodeId =
+          targetNodeId === '__early_ow__'
+            ? earlyTtsTargetNodeRef.current
+            : targetNodeId;
+
+        console.log(`[TTS] All chunks done (${preserveNodeAudio ? 'quick reply' : resolvedNodeId || 'early-ow-pending'})`);
         setTtsState('idle');
         ttsNodeRef.current = null;
 
         if (preserveNodeAudio) return;
 
+        // If early TTS finished even before metadata JSON completed & created the node, stash it!
+        if (!resolvedNodeId) {
+          earlyTtsPendingAudioRef.current = finalDataUrl;
+          return;
+        }
+
         // Store on the project node (field is `voiceoverAudio` in SceneNode type)
         const projStore = useProjectStore.getState();
-        const node = projStore.currentProject?.nodes.find(n => n.id === targetNodeId);
+        const node = projStore.currentProject?.nodes.find(n => n.id === resolvedNodeId);
         if (node) {
-          projStore.updateNode(targetNodeId, {
+          projStore.updateNode(resolvedNodeId, {
             data: { ...(node.data as any), voiceoverAudio: finalDataUrl, voiceoverAutoplay: true },
           } as any);
-          console.log(`[TTS] Voiceover saved on node ${targetNodeId} (${Math.round(finalDataUrl.length / 1024)}KB)`);
+          console.log(`[TTS] Voiceover saved on node ${resolvedNodeId} (${Math.round(finalDataUrl.length / 1024)}KB)`);
           persistCheckpointRef.current?.('tts-ready');
         }
         // Update player store scene — set voiceover but DON'T autoplay now (chunks already played).
         const playerScene = usePlayerStore.getState().currentScene;
-        if (playerScene && playerScene.nodeId === targetNodeId) {
+        if (playerScene && playerScene.nodeId === resolvedNodeId) {
           usePlayerStore.getState().setCurrentScene({
             ...playerScene,
             voiceover: getBlobUrl(finalDataUrl),
@@ -917,8 +938,8 @@ export default function AdventureEngine() {
     if (!settings.tts.enabled || !settings.googleApiKey) return;
     // Skip if already has voiceover (will be handled by audio effect)
     if (currentScene.voiceover) return;
-    // Skip if TTS is already running for this node (started early from OW)
-    if (ttsNodeRef.current === currentScene.nodeId) return;
+    // Skip if TTS is already running for this node (including early streaming OW TTS)
+    if (ttsNodeRef.current === currentScene.nodeId || ttsNodeRef.current === '__early_ow__' || earlyTtsStartedRef.current) return;
     // Skip if OW result is pending — we just stopped TTS in onComplete,
     // don't restart it for the old scene while the user sees "Continue to Next Scene".
     if (owPendingResult) return;
@@ -1447,6 +1468,7 @@ export default function AdventureEngine() {
    * Display a scene node
    */
   const displayScene = (proj: Project, node: SceneNode) => {
+    owJustStreamedRef.current = false;
     // Interpolate variables in story text and speaker name
     const interpolatedStoryText = interpolateVariables(node.data.storyText);
     const interpolatedSpeakerName = node.data.speakerName
@@ -2003,28 +2025,71 @@ export default function AdventureEngine() {
 
   /**
    * QUICK MODE — Fast In-Scene Reply (NO new scene node, NO new image!).
-   * Appends the player's question/action + brief NPC/narrator reply directly
-   * onto the current scene, persists immediately, and reads ONLY the new reply
-   * aloud using multi-voice Gemini Flash TTS (Narrator + NPC character voice).
+   * Streams the NPC/narrator reply live word-by-word directly inside the current
+   * scene, fires multi-voice Gemini Flash TTS the moment replyText closes, and
+   * persists immediately.
    */
   const handleQuickReply = async (userAction: string) => {
     if (!project || !session || !currentScene || owGenerating || quickGenerating) return;
     const latestProject = useProjectStore.getState().currentProject || project;
     const targetNodeId = currentScene.nodeId;
+    const baseStoryText = `${currentScene.storyText.trimEnd()}\n\n> **You:** ${userAction.trim()}\n\n`;
+    let quickTtsStarted = false;
 
     setQuickGenerating(true);
+
+    // Show the player's prompt callout immediately while tokens start streaming
+    const initialCur = usePlayerStore.getState().currentScene;
+    if (initialCur && initialCur.nodeId === targetNodeId) {
+      setCurrentScene({
+        ...initialCur,
+        storyText: `${baseStoryText}...`,
+      });
+      setTimeout(() => {
+        if (readingScrollRef.current) {
+          readingScrollRef.current.scrollTo({
+            top: readingScrollRef.current.scrollHeight,
+            behavior: 'smooth',
+          });
+        }
+      }, 60);
+    }
+
     try {
       const res = await generateQuickReply(
         latestProject,
         session,
         currentScene.storyText,
-        userAction
+        userAction,
+        undefined,
+        {
+          // Stream reply tokens live into the current scene!
+          onTextDelta: (partialReply) => {
+            const liveCur = usePlayerStore.getState().currentScene;
+            if (liveCur && liveCur.nodeId === targetNodeId) {
+              setCurrentScene({
+                ...liveCur,
+                storyText: `${baseStoryText}${partialReply}`,
+              });
+              if (readingScrollRef.current) {
+                readingScrollRef.current.scrollTop = readingScrollRef.current.scrollHeight;
+              }
+            }
+          },
+          // Start multi-voice Gemini Flash TTS the instant replyText closes (while choices still stream!)
+          onReplyTextComplete: (completedReply) => {
+            if (!quickTtsStarted && completedReply.trim().length > 0) {
+              quickTtsStarted = true;
+              console.log('[QuickMode] Early multi-voice TTS started right on replyText completion');
+              startTTS(completedReply, targetNodeId, { preserveNodeAudio: true });
+            }
+          },
+        }
       );
 
-      const appendedBlock = `\n\n> **You:** ${userAction.trim()}\n\n${res.replyText.trim()}`;
-      const updatedStoryText = `${currentScene.storyText.trimEnd()}${appendedBlock}`;
+      const updatedStoryText = `${baseStoryText}${res.replyText.trim()}`;
 
-      // Update live currentScene (DialogBox detects append & types only the new reply!)
+      // Finalize live currentScene with exact parsed text & updated choices
       const liveCur = usePlayerStore.getState().currentScene;
       if (liveCur && liveCur.nodeId === targetNodeId) {
         const updatedChoices: PlayerChoice[] =
@@ -2070,7 +2135,7 @@ export default function AdventureEngine() {
       // Continuous auto-save immediately!
       persistCheckpoint('quick-reply');
 
-      // Smoothly scroll reading column down to the new quick reply
+      // Ensure bottom is visible
       setTimeout(() => {
         if (readingScrollRef.current) {
           readingScrollRef.current.scrollTo({
@@ -2078,12 +2143,19 @@ export default function AdventureEngine() {
             behavior: 'smooth',
           });
         }
-      }, 150);
+      }, 100);
 
-      // Speak ONLY the new quick reply aloud in multi-voice (Narrator + NPC character voice!)
-      startTTS(res.replyText, targetNodeId, { preserveNodeAudio: true });
+      // Fallback TTS start if early callback didn't trigger (e.g. plain prose fallback)
+      if (!quickTtsStarted) {
+        startTTS(res.replyText, targetNodeId, { preserveNodeAudio: true });
+      }
     } catch (err) {
       console.error('[AdventureEngine] Quick reply failed:', err);
+      // Restore original story text cleanly if quick reply failed before producing anything
+      const liveCur = usePlayerStore.getState().currentScene;
+      if (liveCur && liveCur.nodeId === targetNodeId && liveCur.storyText.endsWith('...')) {
+        setCurrentScene({ ...liveCur, storyText: currentScene.storyText });
+      }
     } finally {
       setQuickGenerating(false);
     }
@@ -2091,7 +2163,9 @@ export default function AdventureEngine() {
 
   /**
    * Handle open world free-form action.
-   * Sends the player's text to the AI, which generates a new scene continuation.
+   * Sends the player's text to the AI, streams sceneText LIVE word-by-word,
+   * starts early multi-voice TTS the instant sceneText finishes, and seamlessly
+   * auto-advances into the new scene node without extra clicks or re-typing!
    */
   const handleOpenWorldAction = (userAction: string, attachedImages?: Array<{ base64: string; label: string }>) => {
     if (!project || !session) return;
@@ -2101,14 +2175,15 @@ export default function AdventureEngine() {
     setOwStreamText('');
     setOwPendingResult(null);
     owPendingNodeRef.current = null;
+    earlyTtsStartedRef.current = false;
+    earlyTtsTargetNodeRef.current = null;
+    earlyTtsPendingAudioRef.current = null;
 
     // Store user-uploaded images for this action (used in assignUploadedImages handling)
     owUserImagesRef.current = attachedImages;
 
     // Store the custom action text so persistOwSceneNode can create
     // a dedicated choice output on the current scene node for it.
-    // Reset owExistingChoiceRef — handleChoice sets it BEFORE calling us,
-    // but direct text input from OpenWorldInput should NOT reuse any old ref.
     owCustomActionRef.current = userAction;
 
     // Pass the current scene's image so the AI can decide to reuse it
@@ -2118,10 +2193,6 @@ export default function AdventureEngine() {
     // reference the correct node — not whatever scene the player is on later.
     const sourceNodeId = session.currentNodeId;
 
-    // IMPORTANT: Use the FRESH project from the project store, not the player store's
-    // stale snapshot. OW scene nodes/edges are added to useProjectStore, so the player
-    // store's copy is missing them. This caused the context builder's BFS to fail,
-    // dropping from N scenes to 2 when the graph path couldn't be found.
     const freshProject = useProjectStore.getState().currentProject || project;
 
     const abort = generateOpenWorldScene(
@@ -2132,41 +2203,53 @@ export default function AdventureEngine() {
       (status) => {
         setOwStatuses((prev) => [...prev, status]);
       },
-      // onTextDelta — show streaming text
-      (text) => {
-        setOwStreamText((prev) => prev + text);
+      // onTextDelta — live decoded sceneText prefix streamed word-by-word!
+      (fullPartialSceneText) => {
+        setOwStreamText(fullPartialSceneText);
       },
-      // onComplete — text is ready.
-      // Create the scene node + edge IMMEDIATELY so it exists before the button.
-      // TTS and display transition wait for user click.
+      // onComplete — full structured JSON is ready.
+      // Create the scene node + edge, save immediately, and seamlessly auto-advance!
       (result) => {
         setOwGenerating(false);
 
-        // ── Stop any TTS/voiceover for the CURRENT scene ──
-        // When the OW result arrives, the old scene's TTS shouldn't replay.
-        stopTTS();
-        const audioState = audioStateRef.current;
-        if (audioState.voiceover) {
-          audioState.voiceover.stop();
-          audioState.voiceover.unload();
-          audioState.voiceover = null;
+        // Stop any TTS/voiceover from the OLD scene (but preserve early TTS we started for THIS new scene!)
+        if (!earlyTtsStartedRef.current) {
+          stopTTS();
+          const audioState = audioStateRef.current;
+          if (audioState.voiceover) {
+            audioState.voiceover.stop();
+            audioState.voiceover.unload();
+            audioState.voiceover = null;
+          }
         }
 
-        // ── Create the node and edge NOW, before showing the button ──
+        // Create the node and edge NOW
         const nodeInfo = persistOwSceneNode(result, sourceNodeId);
         owPendingNodeRef.current = nodeInfo;
 
-        // Store the result for display when user clicks "Continue"
-        setOwPendingResult(result);
+        // Bind early-started TTS to this newly created nodeId!
+        if (nodeInfo) {
+          earlyTtsTargetNodeRef.current = nodeInfo.nodeId;
+          if (earlyTtsPendingAudioRef.current) {
+            const earlyAudioUrl = earlyTtsPendingAudioRef.current;
+            earlyTtsPendingAudioRef.current = null;
+            const ps = useProjectStore.getState();
+            const createdNode = ps.currentProject?.nodes.find((n) => n.id === nodeInfo.nodeId);
+            if (createdNode) {
+              const unsup = suppressHistoryRecording();
+              ps.updateNode(nodeInfo.nodeId, {
+                data: { ...(createdNode.data as any), voiceoverAudio: earlyAudioUrl, voiceoverAutoplay: true },
+              } as any);
+              unsup();
+            }
+          }
+        }
 
         // --- Extract side panel data from OW result (curiosity facts + mind states) ---
         if (result.curiosityFacts) {
           setCuriosityFacts(result.curiosityFacts);
         }
         if (result.characterMindStates) {
-          // Normalize mind state keys: the AI may use entity names instead of
-          // entity IDs as keys. Resolve name-based keys to ID-based keys so
-          // CharacterLensPanel (which filters by entity.id) works correctly.
           const rawStates = result.characterMindStates as Record<string, any>;
           const normalizedStates: Record<string, any> = {};
           const projectEntities = useProjectStore.getState().currentProject?.entities || [];
@@ -2178,25 +2261,14 @@ export default function AdventureEngine() {
               normalizedStates[key] = value;
             } else {
               const resolvedId = entityByName.get(key.toLowerCase());
-              if (resolvedId) {
-                normalizedStates[resolvedId] = value;
-                console.log(`[AE] Mind state key "${key}" resolved to entity ID "${resolvedId}"`);
-              } else {
-                normalizedStates[key] = value;
-                console.warn(`[AE] Mind state key "${key}" could not be resolved to an entity ID`);
-              }
+              normalizedStates[resolvedId || key] = value;
             }
           }
-
-          console.log('[AE] OW result characterMindStates:', {
-            rawKeys: Object.keys(rawStates),
-            normalizedKeys: Object.keys(normalizedStates),
-          });
 
           setCharacterMindStates(normalizedStates);
         }
 
-        // Apply variable changes immediately (these are game state changes, not display)
+        // Apply variable changes immediately (game state changes)
         if (result.variableChanges) {
           for (const [name, value] of Object.entries(result.variableChanges)) {
             updateVariable(name, value);
@@ -2204,11 +2276,15 @@ export default function AdventureEngine() {
         }
 
         if (nodeInfo) {
-          console.log(`[AdventureEngine] OW scene ready — node ${nodeInfo.nodeId} pre-created, saving checkpoint immediately!`);
+          console.log(`[AdventureEngine] OW scene ready — node ${nodeInfo.nodeId} created, auto-advancing seamlessly!`);
           // CONTINUOUS SAVE #1: Persist scene text + graph edge immediately on generation!
           persistCheckpoint('ow-text-ready');
+          // Seamless auto-transition (zero dead click, zero re-typing from char 0!)
+          owJustStreamedRef.current = true;
+          handleAdvanceToOwScene(result, nodeInfo);
         } else {
           console.error('[AdventureEngine] OW scene ready but node creation FAILED');
+          setOwPendingResult(result);
         }
       },
       // onError
@@ -2220,12 +2296,10 @@ export default function AdventureEngine() {
       (imageDataUrl) => {
         console.log('[AdventureEngine] OW background image ready — persisting immediately');
         const unsuppressImg = suppressHistoryRecording();
-        // Update the pending result
         setOwPendingResult((prev) =>
           prev ? { ...prev, imageDataUrl } : null
         );
 
-        // Update the pre-created node if it exists and doesn't have an image yet
         const pendingNodeId = owPendingNodeRef.current?.nodeId;
         if (pendingNodeId) {
           const ps = useProjectStore.getState();
@@ -2240,7 +2314,6 @@ export default function AdventureEngine() {
           }
         }
 
-        // If the user already advanced and the new scene has no image, update it.
         const cur = usePlayerStore.getState().currentScene;
         if (cur && !cur.backgroundImage) {
           setCurrentScene({ ...cur, backgroundImage: getBlobUrl(imageDataUrl) });
@@ -2256,19 +2329,16 @@ export default function AdventureEngine() {
           }
         }
         unsuppressImg();
-        // CONTINUOUS SAVE #2: Immediately persist the newly generated scene image to IndexedDB, Vault & Server!
         persistCheckpoint('ow-image-ready');
       },
       // onMusicReady — music found from BM25 search, assign to current/pending scene
       (musicDataUrl, musicMeta) => {
         console.log(`[AdventureEngine] OW music ready: "${musicMeta.title}" — persisting immediately`);
         const unsuppressMusic = suppressHistoryRecording();
-        // Update the pending result with music
         setOwPendingResult((prev) =>
           prev ? { ...prev, musicDataUrl, musicMetadata: musicMeta } : null
         );
 
-        // Update the pre-created node if it exists
         const pendingNodeId = owPendingNodeRef.current?.nodeId;
         if (pendingNodeId) {
           const ps = useProjectStore.getState();
@@ -2283,7 +2353,6 @@ export default function AdventureEngine() {
           }
         }
 
-        // If the user already advanced, set music on the live scene
         const cur = usePlayerStore.getState().currentScene;
         if (cur && !cur.backgroundMusic) {
           setCurrentScene({ ...cur, backgroundMusic: getBlobUrl(musicDataUrl), musicKeepPlaying: true });
@@ -2299,13 +2368,10 @@ export default function AdventureEngine() {
           }
         }
         unsuppressMusic();
-        // CONTINUOUS SAVE #3: Persist newly downloaded background music!
         persistCheckpoint('ow-music-ready');
       },
       currentImage,
-      // onEntityImageReady — called when a missing entity reference image is generated
-      // during the pre-scene-image phase. Updates the entity in the project store so
-      // the reference image is persisted and available for future scene generations.
+      // onEntityImageReady
       (entityId, imageDataUrl) => {
         console.log(`[AdventureEngine] Entity reference image ready: ${entityId}`);
         const unsuppressEntity = suppressHistoryRecording();
@@ -2313,10 +2379,15 @@ export default function AdventureEngine() {
         unsuppressEntity();
         persistCheckpoint('ow-entity-image-ready');
       },
-      // userUploadedImages — images the player attached to their action input.
-      // Passed through to the AI so it can see them and optionally assign them
-      // to entities via assignUploadedImages.
-      attachedImages
+      attachedImages,
+      // onSceneTextComplete — fire Early Multi-Voice TTS immediately while LLM finishes metadata JSON!
+      (completedSceneText) => {
+        if (!earlyTtsStartedRef.current && completedSceneText.trim().length > 0) {
+          earlyTtsStartedRef.current = true;
+          console.log('[OpenWorld] Early multi-voice TTS started right on sceneText completion');
+          startTTS(completedSceneText, '__early_ow__');
+        }
+      }
     );
 
     owAbortRef.current = abort;
@@ -2327,18 +2398,16 @@ export default function AdventureEngine() {
 
   /**
    * Advance to the pre-created open-world scene.
-   *
-   * The scene node + edge were already created in onComplete (via persistOwSceneNode).
-   * This handler just transitions the player to the existing node and starts
-   * deferred work (entity creation, image gen, TTS).
-   *
-   * By separating creation (onComplete) from transition (button click), we
-   * ensure the node always exists in the project even if this handler somehow fails.
+   * Accepts optional direct args (overrideResult, overrideNodeInfo) so onComplete
+   * can auto-advance seamlessly without waiting for a React state cycle or extra button click.
    */
-  const handleAdvanceToOwScene = () => {
+  const handleAdvanceToOwScene = (
+    overrideResult?: OpenWorldResult,
+    overrideNodeInfo?: { nodeId: string; sourceChoiceId: string } | null
+  ) => {
     console.log('[AdventureEngine] handleAdvanceToOwScene CALLED');
-    const nodeInfo = owPendingNodeRef.current;
-    const result = owPendingResult;
+    const nodeInfo = overrideNodeInfo !== undefined ? overrideNodeInfo : owPendingNodeRef.current;
+    const result = overrideResult || owPendingResult;
 
     if (!result || !session) {
       console.warn('[AdventureEngine] handleAdvanceToOwScene: no result or session', { hasResult: !!result, hasSession: !!session });
@@ -2725,8 +2794,8 @@ export default function AdventureEngine() {
           }
         }
 
-        // --- Start TTS for the new scene ---
-        if (result.generateVoiceover !== false) {
+        // --- Start TTS for the new scene (skip if early streaming TTS already started!) ---
+        if (result.generateVoiceover !== false && !earlyTtsStartedRef.current) {
           startTTS(result.sceneText, newNodeId);
         }
 
@@ -3206,17 +3275,19 @@ export default function AdventureEngine() {
               {owGenerating ? (
                 <DialogBox
                   speakerName="Narrator"
-                  text={owStreamText || 'Weaving the next scene...'}
+                  text={owStreamText || 'Thinking & weaving the next scene...'}
                   onComplete={() => {}}
                   textSpeed={0}
                   inlineScroll={false}
+                  ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
+                  onToggleTTS={handleToggleTTS}
                 />
               ) : (
                 <DialogBox
                   speakerName={currentScene.speakerName}
                   text={currentScene.storyText}
                   onComplete={handleTypingComplete}
-                  textSpeed={dialogEditing ? 0 : preferences.textSpeed}
+                  textSpeed={(dialogEditing || quickGenerating || owJustStreamedRef.current) ? 0 : preferences.textSpeed}
                   inlineScroll={false}
                   editable={dialogEditing}
                   onTextChange={handleSceneTextEdit}
@@ -3227,7 +3298,7 @@ export default function AdventureEngine() {
 
               {owPendingResult && (
                 <button
-                  onClick={handleAdvanceToOwScene}
+                  onClick={() => handleAdvanceToOwScene()}
                   className="w-full py-3.5 px-4 rounded-xl text-base font-semibold bg-gradient-to-r from-amber-500 to-yellow-400 text-black hover:from-amber-400 hover:to-yellow-300 shadow-lg shadow-amber-500/30 animate-pulse transition-all"
                 >
                   Continue to Next Scene →
@@ -3433,17 +3504,19 @@ export default function AdventureEngine() {
             {owGenerating ? (
               <DialogBox
                 speakerName="Narrator"
-                text={owStreamText || 'Weaving the next scene...'}
+                text={owStreamText || 'Thinking & weaving the next scene...'}
                 onComplete={() => {}}
                 textSpeed={0}
                 inlineScroll={false}
+                ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
+                onToggleTTS={handleToggleTTS}
               />
             ) : (
               <DialogBox
                 speakerName={currentScene.speakerName}
                 text={currentScene.storyText}
                 onComplete={handleTypingComplete}
-                textSpeed={dialogEditing ? 0 : preferences.textSpeed}
+                textSpeed={(dialogEditing || quickGenerating || owJustStreamedRef.current) ? 0 : preferences.textSpeed}
                 inlineScroll={false}
                 editable={dialogEditing}
                 onTextChange={handleSceneTextEdit}
@@ -3452,10 +3525,10 @@ export default function AdventureEngine() {
               />
             )}
 
-            {/* Ready to Advance Banner */}
+            {/* Ready to Advance Banner (fallback only if auto-advance skipped) */}
             {owPendingResult && (
               <button
-                onClick={handleAdvanceToOwScene}
+                onClick={() => handleAdvanceToOwScene()}
                 className="w-full py-3.5 px-4 rounded-xl text-sm font-semibold bg-gradient-to-r from-amber-500 to-yellow-400 text-black shadow-lg shadow-amber-500/30 animate-pulse transition-all"
               >
                 Continue to Next Scene →
@@ -3582,16 +3655,18 @@ export default function AdventureEngine() {
                     )}
                   </div>
                   {owGenerating ? (
-                    /* Show a loading state while the AI generates (structured JSON isn't streamable to UI) */
+                    /* Live-streamed scene text while the AI generates */
                     <DialogBox
                       speakerName="Narrator"
-                      text={owStreamText || 'Writing the next scene...'}
+                      text={owStreamText || 'Thinking & weaving the next scene...'}
                       onComplete={() => {}}
                       textSpeed={0}
                       maxHeight={dialogMaxHeight}
+                      ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
+                      onToggleTTS={handleToggleTTS}
                     />
                   ) : owPendingResult ? (
-                    /* Scene is ready — keep showing current scene text, don't reveal next scene yet */
+                    /* Scene is ready — fallback if auto-advance skipped */
                     <DialogBox
                       speakerName={currentScene.speakerName}
                       text={currentScene.storyText}
@@ -3606,7 +3681,7 @@ export default function AdventureEngine() {
                       speakerName={currentScene.speakerName}
                       text={currentScene.storyText}
                       onComplete={handleTypingComplete}
-                      textSpeed={dialogEditing ? 0 : preferences.textSpeed}
+                      textSpeed={(dialogEditing || quickGenerating || owJustStreamedRef.current) ? 0 : preferences.textSpeed}
                       maxHeight={dialogMaxHeight}
                       editable={dialogEditing}
                       onTextChange={handleSceneTextEdit}
@@ -3626,11 +3701,11 @@ export default function AdventureEngine() {
                   </div>
                 )}
 
-                {/* "Next Scene Ready" button — always visible when OW scene is ready */}
+                {/* "Next Scene Ready" button — fallback if auto-advance skipped */}
                 {owPendingResult && (
                   <div className="w-80">
                     <button
-                      onClick={handleAdvanceToOwScene}
+                      onClick={() => handleAdvanceToOwScene()}
                       className="
                         w-full py-4 rounded-lg text-base font-semibold
                         bg-gradient-to-r from-amber-500/80 to-yellow-400/80

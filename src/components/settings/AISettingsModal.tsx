@@ -479,26 +479,41 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                       const p = e.target.value;
                       setImageProvider(p);
                       if (p === 'antigravity') setImageModel('nano-banana-3');
-                      else if (p === 'openrouter') setImageModel('google/gemini-2.5-flash-image-preview');
+                      else if (p === 'openrouter') setImageModel('google/gemini-3.1-flash-lite-image');
                       else if (p === 'gemini') setImageModel('gemini-3.1-flash-image-preview');
                     }}
                     className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
                   >
-                    <option value="antigravity">Antigravity Subscription (Nano Banana 3)</option>
-                    <option value="openrouter">OpenRouter</option>
+                    <option value="openrouter">OpenRouter (Nano Banana 2 Lite ~3s / Nano Banana 3 ~5s)</option>
+                    <option value="antigravity">Antigravity Subscription (Nano Banana 3 — Free)</option>
                     <option value="gemini">Google Gemini API (Direct)</option>
                   </select>
                 </div>
 
                 <div>
                   <label className="block text-xs text-gray-400 mb-1">Model</label>
-                  <input
-                    type="text"
-                    value={imageModel}
-                    disabled={!isAdmin}
-                    onChange={(e) => setImageModel(e.target.value)}
-                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white font-mono"
-                  />
+                  {imageProvider === 'openrouter' ? (
+                    <select
+                      value={imageModel}
+                      disabled={!isAdmin}
+                      onChange={(e) => setImageModel(e.target.value)}
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
+                    >
+                      <option value="google/gemini-3.1-flash-lite-image">Nano Banana 2 Lite — Ultra Fast (~3s)</option>
+                      <option value="google/gemini-nano-banana-3">Nano Banana 3 — Fast + Max Fidelity (~5s)</option>
+                      <option value="google/gemini-3.1-flash-image">Nano Banana 2 (Gemini 3.1 Flash Image)</option>
+                      <option value="google/gemini-3-pro-image">Nano Banana Pro (High Detail)</option>
+                      <option value="google/gemini-2.5-flash-image">Nano Banana 1 (Classic Fast)</option>
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={imageModel}
+                      disabled={!isAdmin}
+                      onChange={(e) => setImageModel(e.target.value)}
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white font-mono"
+                    />
+                  )}
                 </div>
               </div>
 

@@ -239,8 +239,8 @@ function parseRoleSegments(
   }
   flushNarration();
 
-  // Split each block into sentence-based chunks with low-latency first chunk
-  const thresholds = [110, 220, 380];
+  // Split each block into sentence-based chunks with an ultra-fast first chunk (85c) for low TTFA
+  const thresholds = [85, 200, 360];
   const segments: TTSSegment[] = [];
   let globalChunkIdx = 0;
 
@@ -459,7 +459,7 @@ export function streamTTS(
         segments.map((s) => `${s.speaker}(${s.voice}): ${s.text.length}c`)
       );
 
-      // Fire chunks in parallel with bounded concurrency (4 at a time) for low latency & stability
+      // Fire chunks in parallel with bounded concurrency (6 at a time) for low latency & smooth multi-voice playback
       const results: (TTSChunkResult | null)[] = new Array(segments.length).fill(null);
       let nextToDeliver = 0;
 
@@ -472,7 +472,7 @@ export function streamTTS(
         }
       };
 
-      const CONCURRENCY = 4;
+      const CONCURRENCY = 6;
       let cursor = 0;
       const runWorker = async () => {
         while (cursor < segments.length && !cancelled) {
