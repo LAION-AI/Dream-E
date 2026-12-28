@@ -45,12 +45,9 @@ import ReferenceApprovalOverlay from '@components/media/ReferenceApprovalOverlay
 import TTSGenerationOverlay from '@components/media/TTSGenerationOverlay';
 import AssetPicker from '@components/media/AssetPicker';
 import { useEditorStore } from '@stores/useEditorStore';
-
-const GEMINI_VOICE_OPTIONS = [
-  'Zephyr', 'Kore', 'Fenrir', 'Puck', 'Aoede', 'Charon', 'Leda', 'Orus',
-  'Callirrhoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina',
-  'Erinome', 'Achird', 'Sulafat', 'Vindemiatrix', 'Sadachbia', 'Gacrux',
-];
+import { GEMINI_VOICE_CATALOG, DEFAULT_NARRATOR_VOICE, pickVoiceForCharacter } from '@/utils/geminiVoices';
+import { previewGeminiVoice } from '@/services/ttsService';
+import { useImageGenStore } from '@/stores/useImageGenStore';
 
 // =============================================================================
 // DESCRIPTION TEMPLATES — schema-inspired heading prompts
@@ -566,18 +563,48 @@ export default function EntityManager({ isOpen, onClose, category }: EntityManag
                         <span>Player Character (PC)</span>
                       </label>
 
-                      <div className="flex items-center gap-2">
-                        <label className="text-xs text-editor-muted">TTS Voice:</label>
-                        <select
-                          value={selectedEntity.ttsVoice || ''}
-                          onChange={(e) => handleUpdateField({ ttsVoice: e.target.value || undefined })}
-                          className="bg-editor-bg border border-editor-border rounded-md px-2 py-1 text-xs text-editor-text"
-                        >
-                          <option value="">Auto-assign</option>
-                          {GEMINI_VOICE_OPTIONS.map((v) => (
-                            <option key={v} value={v}>{v}</option>
-                          ))}
-                        </select>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="text-xs text-editor-muted">Character Voice (TTS):</label>
+                        {(() => {
+                          const narrVoice = useImageGenStore.getState().tts.voice || DEFAULT_NARRATOR_VOICE;
+                          const autoVoice = pickVoiceForCharacter(
+                            { ...selectedEntity, ttsVoice: undefined },
+                            selectedEntity.name,
+                            narrVoice,
+                            currentProject?.entities || []
+                          );
+                          const activeVoice = selectedEntity.ttsVoice || autoVoice;
+                          return (
+                            <>
+                              <select
+                                value={selectedEntity.ttsVoice || ''}
+                                onChange={(e) => handleUpdateField({ ttsVoice: e.target.value || undefined })}
+                                className="bg-editor-bg border border-editor-border rounded-md px-2 py-1 text-xs text-editor-text max-w-[260px]"
+                              >
+                                <option value="">Auto (Age/Gender → {autoVoice})</option>
+                                <optgroup label="Female Voices">
+                                  {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'female').map((v) => (
+                                    <option key={v.name} value={v.name}>{v.label}</option>
+                                  ))}
+                                </optgroup>
+                                <optgroup label="Male Voices">
+                                  {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'male').map((v) => (
+                                    <option key={v.name} value={v.name}>{v.label}</option>
+                                  ))}
+                                </optgroup>
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => previewGeminiVoice(activeVoice, `Hi, I'm ${selectedEntity.name}.`).catch(() => {})}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600/70 hover:bg-emerald-500 text-white text-xs"
+                                title={`Preview ${activeVoice} voice`}
+                              >
+                                <Volume2 size={12} />
+                                <span>Test</span>
+                              </button>
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
                   )}

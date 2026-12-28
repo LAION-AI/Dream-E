@@ -195,7 +195,7 @@ const DEFAULT_IMAGE_SETTINGS: ImageGenSettings = {
 const DEFAULT_TTS: TTSSettings = {
   enabled: true,
   model: 'google/gemini-3.8-flash-lite-tts',
-  voice: 'Zephyr',
+  voice: 'Schedar',
   instruction: 'Read aloud in a very natural fluid audiobook narrator style, very genuine:',
 };
 
@@ -257,7 +257,9 @@ When the current scene is "The Dream Room" and the player describes, pastes, or 
 - Immediately leave the Dream Room and launch straight into a vivid, grounded opening scene of their scenario (no meta-discussion or asking clarifying questions).
 - In **newEntities**, AUTOMATICALLY create complete, rich entity profiles for:
   1. The **Player Character** (category: "character", **isPlayerCharacter: true**) with detailed physical appearance (age, ethnicity, height, build, hair, face, clothing), background, and an assigned **ttsVoice**.
-  2. **All mentioned NPCs** (category: "character") with rich physical appearance, Big Five psychology, social ties, and each with a DISTINCT **ttsVoice** from: Zephyr, Puck, Charon, Kore, Fenrir, Leda, Orus, Aoede, Callirrhoe, Enceladus, Iapetus, Umbriel, Algieba, Despina, Erinome, Achird, Sulafat.
+  2. **All mentioned NPCs** (category: "character") with rich physical appearance, Big Five psychology, social ties, and each with a DISTINCT, **age- & gender-matched ttsVoice**:
+     - Female Young: Leda, Laomedeia, Kore | Female Adult: Aoede, Despina, Callirrhoe, Sulafat, Zephyr | Female Mature: Erinome, Autonoe, Gacrux, Vindemiatrix
+     - Male Teen/Young: Puck, Achird, Fenrir, Sadachbia | Male Adult: Algieba, Alnilam, Umbriel, Enceladus, Zubenelgenubi | Male Deep/Mature: Charon, Orus, Iapetus, Algenib, Rasalgethi, Sadaltager (NEVER assign a female voice to a male character or vice versa!)
   3. The **starting Location** (category: "location") with concrete architecture, lighting, materials, and atmosphere.
   4. Any **important Objects** mentioned (category: "object").
 - Populate **generateEntityImages** with a detailed, photorealistic/cinematic visual prompt for EVERY new entity (including the Player Character, NPCs, Location, and key Objects) so the app can immediately propose reference portraits to the player!
@@ -530,8 +532,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 12: Per-NPC subjective perspective + 2-alternative anti-cliché thinking protocol.
-      version: 12,
+      // Version 13: Steady narrator default ('Schedar') + age/gender-matched character TTS voices.
+      version: 13,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -630,6 +632,14 @@ export const useImageGenStore = create<AISettingsStore>()(
           if (persisted?.writer) {
             persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
             persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
+          }
+        }
+        if (version < 13) {
+          if (persisted?.writer) {
+            persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
+          }
+          if (persisted?.tts && (!persisted.tts.voice || persisted.tts.voice === 'Zephyr')) {
+            persisted.tts.voice = 'Schedar';
           }
         }
         return persisted;

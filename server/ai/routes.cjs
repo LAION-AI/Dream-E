@@ -137,7 +137,7 @@ function resolveRuntimeConfig(db) {
   const ttsModel = cfg.tts_model || process.env.DREAME_TTS_MODEL || (
     ttsProvider === 'openrouter' ? 'google/gemini-3.8-flash-lite-tts' : 'gemini-2.5-flash-preview-tts'
   );
-  const ttsVoice = cfg.tts_voice || 'Zephyr';
+  const ttsVoice = cfg.tts_voice || 'Schedar';
   const ttsApiKey = cfg.tts_api_key || (ttsProvider === 'openrouter' ? openrouterKey : geminiKey);
 
   const asrProvider = cfg.asr_provider || process.env.DREAME_ASR_PROVIDER || (openrouterKey ? 'openrouter' : 'gemini');

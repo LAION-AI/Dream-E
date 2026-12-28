@@ -57,7 +57,7 @@ import EntityManager from '@components/entities/EntityManager';
 import ReferenceApprovalOverlay, { type ReferenceProposalItem } from '@components/media/ReferenceApprovalOverlay';
 import { AISettingsModal } from '@components/settings/AISettingsModal';
 import { Modal } from '@components/common';
-import { generateOpenWorldScene, searchAndAssignMusic, type OpenWorldStatus, type OpenWorldResult } from '@/services/openWorldService';
+import { generateOpenWorldScene, generateQuickReply, searchAndAssignMusic, type OpenWorldStatus, type OpenWorldResult } from '@/services/openWorldService';
 import { findLongestBranchLatestScene } from '@/utils/graphDepth';
 import { saveLastRoute } from '@services/nativeBridge';
 import { generateId } from '@/utils/idGenerator';
@@ -128,6 +128,7 @@ export default function AdventureEngine() {
   // Open World state
   const [owStatuses, setOwStatuses] = useState<OpenWorldStatus[]>([]);
   const [owGenerating, setOwGenerating] = useState(false);
+  const [quickGenerating, setQuickGenerating] = useState(false);
   const [owPendingResult, setOwPendingResult] = useState<OpenWorldResult | null>(null);
   const [owStreamText, setOwStreamText] = useState('');
   const owAbortRef = useRef<(() => void) | null>(null);
@@ -784,20 +785,28 @@ export default function AdventureEngine() {
    * Start TTS for given text, targeting a specific scene node.
    * Can be called before the scene is even displayed (early-start from OW onComplete).
    */
-  const startTTS = useCallback((text: string, targetNodeId: string) => {
+  const startTTS = useCallback((text: string, targetNodeId: string, opts?: { preserveNodeAudio?: boolean }) => {
     const settings = useImageGenStore.getState();
     // Server manages OpenRouter (google/gemini-3.8-flash-lite-tts) & Gemini TTS credentials
     if (!settings.tts.enabled) return;
-    if (!text || text.trim().length < 10) return;
+    if (!text || text.trim().length < 5) return;
 
-    // Don't re-generate if already generating for this node
-    if (ttsNodeRef.current === targetNodeId) return;
+    const preserveNodeAudio = !!opts?.preserveNodeAudio;
+    // Don't re-generate if already generating full scene TTS for this node (Quick Replies always interrupt cleanly)
+    if (!preserveNodeAudio && ttsNodeRef.current === targetNodeId) return;
 
-    // Cancel previous TTS
+    // Cancel previous TTS & pre-recorded voiceover cleanly
     ttsHandleRef.current?.cancel();
     ttsPlayerRef.current?.stop();
+    if (audioStateRef.current.voiceover) {
+      try {
+        audioStateRef.current.voiceover.stop();
+        audioStateRef.current.voiceover.unload();
+      } catch {}
+      audioStateRef.current.voiceover = null;
+    }
 
-    ttsNodeRef.current = targetNodeId;
+    ttsNodeRef.current = preserveNodeAudio ? `${targetNodeId}_quick_${Date.now()}` : targetNodeId;
     setTtsState('loading');
 
     const voiceVolume = (preferences.voiceVolume ?? 1) * (preferences.masterVolume ?? 1);
@@ -805,7 +814,7 @@ export default function AdventureEngine() {
     ttsPlayerRef.current = player;
     const projectEntities = useProjectStore.getState().currentProject?.entities || [];
 
-    console.log(`[TTS] Starting chunked multi-voice TTS for node ${targetNodeId}`);
+    console.log(`[TTS] Starting chunked multi-voice TTS for ${preserveNodeAudio ? 'quick reply in ' : 'node '}${targetNodeId}`);
 
     const handle = streamTTS(
       text,
@@ -815,11 +824,13 @@ export default function AdventureEngine() {
         setTtsState('playing');
         player.enqueue(chunk.dataUrl);
       },
-      // onAllDone — store final concatenated audio on the scene node
+      // onAllDone — store final concatenated audio on the scene node (unless quick-reply segment)
       (finalDataUrl) => {
-        console.log(`[TTS] All chunks done, storing voiceover on ${targetNodeId}`);
+        console.log(`[TTS] All chunks done (${preserveNodeAudio ? 'quick reply' : targetNodeId})`);
         setTtsState('idle');
         ttsNodeRef.current = null;
+
+        if (preserveNodeAudio) return;
 
         // Store on the project node (field is `voiceoverAudio` in SceneNode type)
         const projStore = useProjectStore.getState();
@@ -829,15 +840,15 @@ export default function AdventureEngine() {
             data: { ...(node.data as any), voiceoverAudio: finalDataUrl, voiceoverAutoplay: true },
           } as any);
           console.log(`[TTS] Voiceover saved on node ${targetNodeId} (${Math.round(finalDataUrl.length / 1024)}KB)`);
+          persistCheckpointRef.current?.('tts-ready');
         }
         // Update player store scene — set voiceover but DON'T autoplay now (chunks already played).
-        // voiceoverAutoplay=true on the node means it will auto-play when RE-ENTERING this scene later.
         const playerScene = usePlayerStore.getState().currentScene;
         if (playerScene && playerScene.nodeId === targetNodeId) {
           usePlayerStore.getState().setCurrentScene({
             ...playerScene,
             voiceover: getBlobUrl(finalDataUrl),
-            voiceoverAutoplay: false, // false for current session (already playing)
+            voiceoverAutoplay: false,
           });
         }
       },
@@ -1987,6 +1998,94 @@ export default function AdventureEngine() {
       console.error('[AdventureEngine] persistOwSceneNode failed:', err?.message || err, err?.stack);
       unsuppress();
       return null;
+    }
+  };
+
+  /**
+   * QUICK MODE — Fast In-Scene Reply (NO new scene node, NO new image!).
+   * Appends the player's question/action + brief NPC/narrator reply directly
+   * onto the current scene, persists immediately, and reads ONLY the new reply
+   * aloud using multi-voice Gemini Flash TTS (Narrator + NPC character voice).
+   */
+  const handleQuickReply = async (userAction: string) => {
+    if (!project || !session || !currentScene || owGenerating || quickGenerating) return;
+    const latestProject = useProjectStore.getState().currentProject || project;
+    const targetNodeId = currentScene.nodeId;
+
+    setQuickGenerating(true);
+    try {
+      const res = await generateQuickReply(
+        latestProject,
+        session,
+        currentScene.storyText,
+        userAction
+      );
+
+      const appendedBlock = `\n\n> **You:** ${userAction.trim()}\n\n${res.replyText.trim()}`;
+      const updatedStoryText = `${currentScene.storyText.trimEnd()}${appendedBlock}`;
+
+      // Update live currentScene (DialogBox detects append & types only the new reply!)
+      const liveCur = usePlayerStore.getState().currentScene;
+      if (liveCur && liveCur.nodeId === targetNodeId) {
+        const updatedChoices: PlayerChoice[] =
+          res.choices && res.choices.length > 0
+            ? res.choices.map((label, idx) => ({
+                id: `choice_${targetNodeId}_q_${Date.now()}_${idx}`,
+                label,
+                isAvailable: true,
+                isLocked: false,
+              }))
+            : liveCur.choices;
+
+        setCurrentScene({
+          ...liveCur,
+          storyText: updatedStoryText,
+          choices: updatedChoices,
+        });
+      }
+
+      // Persist directly onto the EXISTING scene node (no new node, no new image!)
+      const projStore = useProjectStore.getState();
+      const existingNode = projStore.currentProject?.nodes.find((n) => n.id === targetNodeId);
+      if (existingNode && existingNode.type === 'scene') {
+        const unsup = suppressHistoryRecording();
+        const nodeData = existingNode.data as Record<string, unknown>;
+        const nextChoices =
+          res.choices && res.choices.length > 0
+            ? res.choices.map((label, idx) => ({
+                id: `choice_${targetNodeId}_q_${Date.now()}_${idx}`,
+                label,
+              }))
+            : nodeData.choices;
+        projStore.updateNode(targetNodeId, {
+          data: {
+            ...nodeData,
+            storyText: updatedStoryText,
+            choices: nextChoices,
+          },
+        } as any);
+        unsup();
+      }
+
+      // Continuous auto-save immediately!
+      persistCheckpoint('quick-reply');
+
+      // Smoothly scroll reading column down to the new quick reply
+      setTimeout(() => {
+        if (readingScrollRef.current) {
+          readingScrollRef.current.scrollTo({
+            top: readingScrollRef.current.scrollHeight,
+            behavior: 'smooth',
+          });
+        }
+      }, 150);
+
+      // Speak ONLY the new quick reply aloud in multi-voice (Narrator + NPC character voice!)
+      startTTS(res.replyText, targetNodeId, { preserveNodeAudio: true });
+    } catch (err) {
+      console.error('[AdventureEngine] Quick reply failed:', err);
+    } finally {
+      setQuickGenerating(false);
     }
   };
 
@@ -3152,7 +3251,9 @@ export default function AdventureEngine() {
                     owExistingChoiceRef.current = null;
                     handleOpenWorldAction(text, attachedImages);
                   }}
+                  onQuickSubmit={!isDreamRoomScene ? handleQuickReply : undefined}
                   disabled={owGenerating}
+                  quickGenerating={quickGenerating}
                   placeholder={
                     isDreamRoomScene
                       ? 'Describe your story or tap mic...'
@@ -3380,7 +3481,9 @@ export default function AdventureEngine() {
                   owExistingChoiceRef.current = null;
                   handleOpenWorldAction(text, attachedImages);
                 }}
+                onQuickSubmit={!isDreamRoomScene ? handleQuickReply : undefined}
                 disabled={owGenerating}
+                quickGenerating={quickGenerating}
                 placeholder={
                   isDreamRoomScene
                     ? 'Describe your story or tap mic...'

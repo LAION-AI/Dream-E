@@ -21,6 +21,10 @@ import { Howl } from 'howler';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { registerBlob } from '@/utils/blobCache';
 import { authFetch } from '@services/authService';
+import {
+  DEFAULT_NARRATOR_VOICE,
+  pickVoiceForCharacter,
+} from '@/utils/geminiVoices';
 import type { Entity } from '@/types';
 
 // =============================================================================
@@ -47,54 +51,85 @@ interface TTSSegment {
   voice: string;
 }
 
-// Distinct Gemini TTS voice pool for automatic character assignment
-const CHARACTER_VOICE_POOL = [
-  'Kore', 'Fenrir', 'Aoede', 'Charon', 'Leda', 'Orus',
-  'Puck', 'Callirrhoe', 'Enceladus', 'Iapetus', 'Umbriel',
-  'Algieba', 'Despina', 'Erinome', 'Achird', 'Sulafat',
-];
-
-function hashString(str: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return Math.abs(h);
+/**
+ * Strip Markdown emphasis (**bold**, *italic*, _italic_) so Gemini Flash TTS
+ * reads natural speech without ever speaking symbols.
+ */
+function cleanTextForSpeech(text: string): string {
+  return text
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/(^|[\s("„“—-])\*([^*\n]+)\*(?=[\s.,!?;:)"”'—-]|$)/g, '$1$2')
+    .replace(/(^|[\s("„“—-])_([^_\n]+)_(?=[\s.,!?;:)"”'—-]|$)/g, '$1$2')
+    .replace(/\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
  * Resolve which Gemini TTS voice should speak a given speaker name.
+ * Uses the narrator voice for narration, and for characters uses:
+ *   1. Explicit per-character `entity.ttsVoice`
+ *   2. Age & gender-matched Gemini Flash TTS voice via `pickVoiceForCharacter()`
  */
 function resolveVoiceForSpeaker(
   speaker: string,
   narratorVoice: string,
   entities: Entity[] = []
 ): string {
-  const clean = speaker.trim();
+  const clean = speaker.replace(/^\*\*|\*\*$/g, '').trim();
   if (!clean || clean.toLowerCase() === 'narrator') {
-    return narratorVoice;
+    return narratorVoice || DEFAULT_NARRATOR_VOICE;
   }
 
-  // Match entity by exact or partial name
   const lower = clean.toLowerCase();
-  const matched = entities.find(
-    (e) =>
-      e.category === 'character' &&
-      (e.name.toLowerCase() === lower ||
+  const chars = entities.filter((e) => e.category === 'character');
+  const matched =
+    chars.find((e) => e.name.toLowerCase() === lower) ||
+    chars.find(
+      (e) =>
         e.name.toLowerCase().startsWith(lower + ' ') ||
-        lower.startsWith(e.name.toLowerCase() + ' '))
-  );
-  if (
-    matched?.ttsVoice &&
-    CHARACTER_VOICE_POOL.some((v) => v.toLowerCase() === matched.ttsVoice!.toLowerCase())
-  ) {
-    return matched.ttsVoice;
-  }
+        lower.startsWith(e.name.toLowerCase() + ' ') ||
+        e.name.toLowerCase().split(/\s+/).includes(lower)
+    ) ||
+    null;
 
-  // Deterministic distinct voice different from narratorVoice
-  const pool = CHARACTER_VOICE_POOL.filter((v) => v.toLowerCase() !== narratorVoice.toLowerCase());
-  return pool[hashString(lower) % pool.length] || 'Kore';
+  return pickVoiceForCharacter(matched, clean, narratorVoice || DEFAULT_NARRATOR_VOICE, entities);
+}
+
+/**
+ * Play a short live voice preview sample for any Gemini Flash TTS voice.
+ */
+export async function previewGeminiVoice(
+  voiceName: string,
+  sampleText?: string
+): Promise<void> {
+  const text =
+    sampleText?.trim() ||
+    `Hello, this is the ${voiceName} voice. Let's see how it sounds in your story.`;
+  const res = await authFetch('/api/v2/ai/generate-tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text,
+      voice: voiceName,
+      speaker: voiceName,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    throw new Error(err.error || 'Voice preview failed');
+  }
+  const data = await res.json();
+  if (!data.dataUrl) throw new Error('No audio returned');
+  const howl = new Howl({
+    src: [data.dataUrl],
+    format: ['mp3', 'wav', 'ogg'],
+    volume: 1.0,
+    onend: () => howl.unload(),
+    onloaderror: () => howl.unload(),
+  });
+  howl.play();
 }
 
 // =============================================================================
@@ -127,7 +162,7 @@ function parseRoleSegments(
   let narrationBuf: string[] = [];
 
   const flushNarration = () => {
-    const joined = narrationBuf.join(' ').replace(/\s+/g, ' ').trim();
+    const joined = cleanTextForSpeech(narrationBuf.join(' '));
     if (joined) blocks.push({ speaker: 'Narrator', text: joined });
     narrationBuf = [];
   };
@@ -139,54 +174,64 @@ function parseRoleSegments(
       continue;
     }
 
-    // Pattern 1: ALL-CAPS speaker heading on its own line (screenplay format)
-    // e.g. "NADIA" or "DR. FRANK WEBER" (max 40 chars, letters/spaces/dots/hyphens)
+    // Skip Quick-Mode echoed player prompt lines (`> **You:** ...`)
+    if (line.startsWith('>')) {
+      i++;
+      continue;
+    }
+
+    // Pattern 1: ALL-CAPS speaker heading on its own line (with or without **bold**)
+    const unbolded = line.replace(/^\*\*|\*\*$/g, '').trim();
     const isSpeakerHeading =
-      line.length >= 2 &&
-      line.length <= 42 &&
-      /^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(line) &&
-      /[A-ZÄÖÜ]{2}/.test(line) &&
+      unbolded.length >= 2 &&
+      unbolded.length <= 42 &&
+      /^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(unbolded) &&
+      /[A-ZÄÖÜ]{2}/.test(unbolded) &&
       i + 1 < lines.length;
 
     if (isSpeakerHeading) {
       let nextIdx = i + 1;
       // Skip optional parenthetical delivery note e.g. "(quietly, amused)"
-      if (nextIdx < lines.length && /^\([^)]{1,120}\)$/.test(lines[nextIdx].trim())) {
+      if (nextIdx < lines.length && /^\([^)]{1,140}\)$/.test(lines[nextIdx].trim())) {
         nextIdx++;
       }
       const dialogueLines: string[] = [];
       while (nextIdx < lines.length) {
         const dl = lines[nextIdx].trim();
-        if (!dl) break;
-        // Stop if another speaker heading starts
-        if (/^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(dl) && /[A-ZÄÖÜ]{2}/.test(dl) && dl.length <= 42) break;
+        if (!dl || dl.startsWith('>')) break;
+        const dlClean = dl.replace(/^\*\*|\*\*$/g, '').trim();
+        if (/^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(dlClean) && /[A-ZÄÖÜ]{2}/.test(dlClean) && dlClean.length <= 42) break;
         dialogueLines.push(dl);
         nextIdx++;
-        // Usually screenplay dialogue is 1 block until blank line
         if (dl.endsWith('"') || dl.endsWith('“') || dl.endsWith('”') || dl.endsWith('«')) break;
       }
 
       if (dialogueLines.length > 0) {
         flushNarration();
-        const spoken = dialogueLines
-          .join(' ')
-          .replace(/^["„“«]+|["„“»]+$/g, '')
-          .trim();
+        const spoken = cleanTextForSpeech(
+          dialogueLines.join(' ').replace(/^["„“«]+|["„“»]+$/g, '')
+        );
         if (spoken) {
-          blocks.push({ speaker: line, text: spoken });
+          blocks.push({ speaker: unbolded, text: spoken });
         }
         i = nextIdx;
         continue;
       }
     }
 
-    // Pattern 2: `Name: "Dialogue"`
-    const colonMatch = line.match(/^([A-ZÄÖÜ][A-Za-zÄÖÜäöüß .'-]{1,30}):\s*["„“](.+)["“”]$/);
-    if (colonMatch) {
-      flushNarration();
-      blocks.push({ speaker: colonMatch[1].trim(), text: colonMatch[2].trim() });
-      i++;
-      continue;
+    // Pattern 2: `Name: "Dialogue"` or `**Name:** "Dialogue"`
+    const colonMatch = line.match(
+      /^(?:\*\*)?([A-ZÄÖÜ][A-Za-zÄÖÜäöüß .'-]{1,32})(?:\*\*)?:\s*(?:\([^)]{1,80}\)\s*)?["„“«]?(.+?)["“”»]?$/
+    );
+    if (colonMatch && (line.includes('"') || line.includes('“') || line.includes('„') || line.startsWith('**'))) {
+      const spk = colonMatch[1].trim();
+      const spoken = cleanTextForSpeech(colonMatch[2].replace(/^["„“«]+|["„“»]+$/g, ''));
+      if (spk.toLowerCase() !== 'you' && spoken) {
+        flushNarration();
+        blocks.push({ speaker: spk, text: spoken });
+        i++;
+        continue;
+      }
     }
 
     narrationBuf.push(line);
@@ -407,7 +452,7 @@ export function streamTTS(
 
   const finalAudio = (async (): Promise<string | null> => {
     try {
-      const narratorVoice = useImageGenStore.getState().tts.voice || 'Zephyr';
+      const narratorVoice = useImageGenStore.getState().tts.voice || DEFAULT_NARRATOR_VOICE;
       const segments = parseRoleSegments(text, narratorVoice, entities);
       console.log(
         `[TTS] Split into ${segments.length} multi-voice chunk(s):`,

@@ -36,10 +36,14 @@ import {
   MapPin,
   Package,
   Lightbulb,
+  Volume2,
 } from 'lucide-react';
 import { authFetch } from '@services/authService';
 import { transcribeAudioBlob, pickSupportedAudioMime } from '@/services/asrService';
 import { useImageGenStore } from '@/stores/useImageGenStore';
+import { useProjectStore } from '@stores/useProjectStore';
+import { GEMINI_VOICE_CATALOG, DEFAULT_NARRATOR_VOICE, pickVoiceForCharacter } from '@/utils/geminiVoices';
+import { previewGeminiVoice } from '@/services/ttsService';
 import { getBlobUrl, blobUrlToBase64 } from '@/utils/blobCache';
 import { ensureAssetBlobUrl } from '@/db/projectsDB';
 import type { EntityCategory } from '@/types';
@@ -453,6 +457,62 @@ export default function ReferenceApprovalOverlay({
               {errorMsg}
             </div>
           )}
+
+          {/* Per-Character Voice Setting (accessible right from Play Mode cast strip!) */}
+          {item.category === 'character' && (() => {
+            const proj = useProjectStore.getState().currentProject;
+            const entity = proj?.entities?.find((e) => e.id === item.entityId);
+            if (!entity) return null;
+            const narrVoice = useImageGenStore.getState().tts.voice || DEFAULT_NARRATOR_VOICE;
+            const autoVoice = pickVoiceForCharacter(
+              { ...entity, ttsVoice: undefined },
+              entity.name,
+              narrVoice,
+              proj?.entities || []
+            );
+            const currentVoice = entity.ttsVoice || '';
+            const activeVoice = currentVoice || autoVoice;
+            return (
+              <div className="p-3 rounded-xl bg-emerald-950/25 border border-emerald-500/30 flex flex-col sm:flex-row sm:items-center gap-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-emerald-200 flex-shrink-0">
+                  <Volume2 size={14} className="text-emerald-300" />
+                  <span>Character Voice:</span>
+                </div>
+                <div className="flex items-center gap-2 flex-1 min-w-0">
+                  <select
+                    value={currentVoice}
+                    onChange={(e) => {
+                      const val = e.target.value || undefined;
+                      useProjectStore.getState().updateEntity(item.entityId, { ttsVoice: val });
+                      useProjectStore.getState().saveProject().catch(() => {});
+                    }}
+                    className="flex-1 min-w-0 bg-editor-bg border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="">Auto (Age/Gender → {autoVoice})</option>
+                    <optgroup label="Female Voices">
+                      {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'female').map((v) => (
+                        <option key={v.name} value={v.name}>{v.label}</option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Male Voices">
+                      {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'male').map((v) => (
+                        <option key={v.name} value={v.name}>{v.label}</option>
+                      ))}
+                    </optgroup>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => previewGeminiVoice(activeVoice, `Hi, I'm ${entity.name}.`).catch(() => {})}
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600/75 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1 flex-shrink-0"
+                    title={`Test ${activeVoice} voice`}
+                  >
+                    <Volume2 size={13} />
+                    <span>Test</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Request Changes / Dictate Bar */}
           <div className="space-y-1.5">

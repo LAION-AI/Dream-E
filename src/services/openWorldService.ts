@@ -1203,3 +1203,124 @@ export function generateOpenWorldScene(
 
   return () => controller.abort();
 }
+
+// =============================================================================
+// QUICK MODE — FAST IN-SCENE REPLY (NO NEW NODE, NO NEW IMAGE)
+// =============================================================================
+
+export interface QuickReplyResult {
+  replyText: string;
+  choices?: string[];
+}
+
+const QUICK_REPLY_SYSTEM_PROMPT = `You are the narrator & NPC roleplayer inside an active scene of an interactive story game (Quick In-Scene Reply Mode).
+
+## GOAL
+The player just said, asked, or did something QUICK inside the CURRENT scene (without changing location or advancing to a new scene).
+Respond briskly and vividly right here inside this same scene:
+- Optionally open with 1–2 concise narrator sentences showing immediate physical reaction / body language / beat.
+- Then have the addressed NPC(s) reply naturally in screenplay dialogue format:
+
+CHARACTER NAME
+(brief emotion / delivery note)
+"Spoken dialogue line(s)..."
+
+## STRICT RULES
+1. **STAY IN THIS EXACT SCENE**: Do NOT change locations, do NOT skip time, do NOT create a whole new chapter. Keep it tight: 2–6 sentences total (~40–140 words).
+2. **PLAYER AGENCY**: NEVER write actions, speech, or decisions for the player character.
+3. **PER-NPC PERSPECTIVE + ANTI-CLICHÉ THINKING (HIDDEN FROM PLAYER)**:
+   Before writing "replyText", think inside "hiddenAntiClicheReasoning" for every reacting NPC:
+   - "npcPerspective": How they perceive the player's remark right now, what they truly think, feel, suspect, or want.
+   - "obviousCliche": The first, predictable stock/cliché reaction (mode collapse).
+   - "smartAlternative": A second, less predictable yet 100% plausible, emotionally intelligent, grounded, interesting reaction.
+   Play out ONLY "smartAlternative" in "replyText"!
+4. **EXACT SCREENPLAY SPEAKER HEADINGS**: Always put the speaking character's name in ALL-CAPS on its own line (e.g. NADIA KOVALEV) followed by an optional (parenthetical) and "quoted dialogue" so multi-voice Gemini TTS switches seamlessly from the Narrator voice to that character's voice!
+5. **MATCH LANGUAGE**: Respond in the same language the player used.
+
+## OUTPUT JSON (STRICT)
+Return ONLY a valid JSON object:
+{
+  "hiddenAntiClicheReasoning": [
+    { "subject": "NPC Name", "npcPerspective": "...", "obviousCliche": "...", "smartAlternative": "..." }
+  ],
+  "replyText": "Short narrator beat (1-2 sentences, optional)\\n\\nCHARACTER NAME\\n(delivery)\\n\\"Dialogue...\\"",
+  "choices": ["Optional updated choice 1", "Optional updated choice 2", "Optional updated choice 3"]
+}`;
+
+/**
+ * Generate a fast in-scene reply (no new node, no new image, no music change).
+ * Designed for quick back-and-forth dialogue or small in-scene interactions.
+ */
+export async function generateQuickReply(
+  project: Project,
+  session: GameSession,
+  currentStoryText: string,
+  userMessage: string,
+  signal?: AbortSignal
+): Promise<QuickReplyResult> {
+  const currentNode = project.nodes.find((n) => n.id === session.currentNodeId);
+  const nodeData = (currentNode?.data || {}) as Record<string, unknown>;
+  const linkedIds = new Set<string>([
+    ...((nodeData.linkedCharacters as string[]) || []),
+    ...((nodeData.linkedLocations as string[]) || []),
+    ...((nodeData.linkedObjects as string[]) || []),
+  ]);
+
+  const entities = project.entities || [];
+  const presentEntities = entities.filter(
+    (e) => linkedIds.has(e.id) || e.isPlayerCharacter
+  );
+  const entityBrief = (presentEntities.length > 0 ? presentEntities : entities.slice(0, 8))
+    .map((e) => {
+      const prof = e.profile ? JSON.stringify(e.profile).slice(0, 260) : '';
+      return `- ${e.name} (${e.isPlayerCharacter ? 'PLAYER CHARACTER' : e.category}): ${(e.summary || e.description || '').slice(0, 260)} ${prof}`;
+    })
+    .join('\n');
+
+  const promptBody = [
+    `[CURRENT SCENE LABEL]: ${currentNode?.label || 'Current Scene'}`,
+    entityBrief ? `[PRESENT CHARACTERS & CONTEXT]:\n${entityBrief}` : '',
+    `[CURRENT SCENE TEXT SO FAR]:\n${currentStoryText.slice(-3500)}`,
+    `[PLAYER QUICK ACTION / QUESTION (stay in this scene)]:\n${userMessage}`,
+    `Respond ONLY with the JSON object containing hiddenAntiClicheReasoning, replyText, and choices.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const controller = new AbortController();
+  const effectiveSignal = signal || controller.signal;
+  const raw = await streamOpenWorldResponse(
+    QUICK_REPLY_SYSTEM_PROMPT,
+    promptBody,
+    effectiveSignal,
+    () => {}
+  );
+
+  let jsonStr = raw.trim();
+  const fence = jsonStr.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
+  if (fence) jsonStr = fence[1].trim();
+  const firstBrace = jsonStr.indexOf('{');
+  const lastBrace = jsonStr.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    jsonStr = jsonStr.slice(firstBrace, lastBrace + 1);
+  }
+
+  try {
+    const parsed = JSON.parse(jsonStr);
+    const replyText = String(parsed.replyText || parsed.sceneText || '').trim();
+    const choices = Array.isArray(parsed.choices)
+      ? parsed.choices.map((c: any) => (typeof c === 'string' ? c : String(c?.label || c?.text || ''))).filter(Boolean).slice(0, 3)
+      : undefined;
+    if (replyText) {
+      return { replyText, choices: choices && choices.length > 0 ? choices : undefined };
+    }
+  } catch {
+    // Fallback if model returned plain prose
+  }
+
+  const fallback = raw.replace(/```[\s\S]*?```/g, '').trim();
+  if (!fallback) {
+    throw new Error('Quick reply returned empty text.');
+  }
+  return { replyText: fallback };
+}

@@ -15,8 +15,127 @@
  * =============================================================================
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Volume2, VolumeX, Loader2 } from 'lucide-react';
+
+/**
+ * Render inline Markdown (**bold**, *italic*, ***bold italic***, _italic_)
+ * cleanly into safe React nodes without dangerouslySetInnerHTML.
+ * Handles unclosed markers gracefully mid-typewriter!
+ */
+function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  // Matches ***bold italic***, **bold**, *italic*, or _italic_ (non-greedy, at least 1 non-space char)
+  const tokenRegex = /(\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|\*(?!\s)[^*\n]+?(?<!\s)\*|_(?!\s)[^_\n]+?(?<!\s)_)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let partIdx = 0;
+
+  while ((match = tokenRegex.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(line.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    const key = `${keyPrefix}_${partIdx++}`;
+    if (token.startsWith('***') && token.endsWith('***') && token.length > 6) {
+      nodes.push(
+        <strong key={key} className="font-bold italic text-white">
+          {token.slice(3, -3)}
+        </strong>
+      );
+    } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      nodes.push(
+        <strong key={key} className="font-bold text-white">
+          {token.slice(2, -2)}
+        </strong>
+      );
+    } else if ((token.startsWith('*') && token.endsWith('*')) || (token.startsWith('_') && token.endsWith('_'))) {
+      nodes.push(
+        <em key={key} className="italic text-white/95">
+          {token.slice(1, -1)}
+        </em>
+      );
+    } else {
+      nodes.push(token);
+    }
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < line.length) {
+    nodes.push(line.slice(lastIndex));
+  }
+  return nodes;
+}
+
+/**
+ * Render screenplay-styled story prose with rich bold/italic formatting,
+ * distinct character speaker headers, parenthetical delivery notes, and
+ * Quick Mode player prompt callouts (`> **You:** ...`).
+ */
+function renderFormattedStoryText(rawText: string): React.ReactNode {
+  const lines = rawText.split(/\r?\n/);
+
+  return lines.map((line, idx) => {
+    const trimmed = line.trim();
+    const isLast = idx === lines.length - 1;
+
+    // Empty line → paragraph spacing
+    if (!trimmed) {
+      return <div key={`sp_${idx}`} className="h-3" />;
+    }
+
+    // Quick-mode player exchange callout (`> ...`)
+    if (trimmed.startsWith('>')) {
+      const content = trimmed.replace(/^>\s*/, '');
+      return (
+        <div
+          key={`qt_${idx}`}
+          className="my-2 px-3 py-2 rounded-xl bg-amber-500/10 border-l-2 border-amber-400/70 text-amber-100/95 text-sm sm:text-base"
+        >
+          {renderInlineMarkdown(content, `qt_${idx}`)}
+        </div>
+      );
+    }
+
+    // Screenplay ALL-CAPS speaker heading (with or without **bold**)
+    const unbolded = trimmed.replace(/^\*\*|\*\*$/g, '').trim();
+    const isSpeakerHeading =
+      unbolded.length >= 2 &&
+      unbolded.length <= 42 &&
+      /^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(unbolded) &&
+      /[A-ZÄÖÜ]{2}/.test(unbolded);
+
+    if (isSpeakerHeading) {
+      return (
+        <div
+          key={`spk_${idx}`}
+          className="mt-3 mb-0.5 text-xs sm:text-sm font-bold tracking-wider uppercase text-indigo-300"
+        >
+          {unbolded}
+        </div>
+      );
+    }
+
+    // Screenplay parenthetical delivery note e.g. `(dry, brisk, genuinely fed up)`
+    if (/^\([^)]{1,140}\)$/.test(trimmed)) {
+      return (
+        <div
+          key={`dir_${idx}`}
+          className="mb-1 text-sm italic text-white/60"
+        >
+          {renderInlineMarkdown(trimmed, `dir_${idx}`)}
+        </div>
+      );
+    }
+
+    // Standard narrative or dialogue paragraph line
+    return (
+      <p key={`ln_${idx}`} className={isLast ? '' : 'mb-1'}>
+        {renderInlineMarkdown(line, `ln_${idx}`)}
+      </p>
+    );
+  });
+}
 
 /**
  * TTS playback state for the speaker icon.
@@ -74,19 +193,25 @@ export default function DialogBox({
   const lastTextRef = useRef<string | null>(null);
 
   /**
-   * Typewriter effect
+   * Typewriter effect — supports seamless incremental append (Quick Mode!)
+   * so appending a quick reply onto the current scene only types the NEW
+   * suffix instead of re-typing the entire scene from character 0!
    */
   useEffect(() => {
-    // Skip if text hasn't actually changed (prevents flickering)
-    // But allow the effect to run on first mount (when lastTextRef is null)
-    if (lastTextRef.current !== null && lastTextRef.current === text) {
+    const prevText = lastTextRef.current;
+    if (prevText !== null && prevText === text) {
       return;
     }
+
+    // Detect if this is an in-scene Quick Mode append (new text starts with previous text)
+    const isAppend = prevText !== null && prevText.length > 0 && text.startsWith(prevText);
+    const startIdx = isAppend ? prevText.length : 0;
     lastTextRef.current = text;
 
-    // Reset when text changes
-    setDisplayedText('');
-    setIsComplete(false);
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
 
     // If instant or no text, show immediately
     if (textSpeed === 0 || !text) {
@@ -96,23 +221,19 @@ export default function DialogBox({
       return;
     }
 
+    setDisplayedText(isAppend ? prevText : '');
+    setIsComplete(false);
+
     // Calculate delay between characters
     const delay = 1000 / textSpeed;
-    let currentIndex = 0;
+    let currentIndex = startIdx;
 
-    // Clear any previous timer before starting a fresh typewriter run
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-
-    // Start typewriter
+    // Start typewriter (from startIdx so Quick Replies type smoothly from the new beat!)
     intervalRef.current = setInterval(() => {
       if (currentIndex < text.length) {
         setDisplayedText(text.slice(0, currentIndex + 1));
         currentIndex++;
       } else {
-        // Complete
         if (intervalRef.current) {
           clearInterval(intervalRef.current);
           intervalRef.current = null;
@@ -122,7 +243,6 @@ export default function DialogBox({
       }
     }, delay);
 
-    // Cleanup - reset lastTextRef so React StrictMode double-invoke works correctly
     return () => {
       if (intervalRef.current) {
         clearInterval(intervalRef.current);
@@ -131,6 +251,11 @@ export default function DialogBox({
       lastTextRef.current = null;
     };
   }, [text, textSpeed]);
+
+  const formattedContent = useMemo(
+    () => renderFormattedStoryText(displayedText),
+    [displayedText]
+  );
 
   // Auto-scroll to bottom as text grows during typewriter (only in inlineScroll mode,
   // and only if the user hasn't scrolled up to read earlier lines)
@@ -261,16 +386,16 @@ export default function DialogBox({
           />
         ) : (
           <div
-            className="text-base sm:text-lg leading-relaxed whitespace-pre-wrap break-words"
+            className="text-base sm:text-lg leading-relaxed break-words"
             style={{
               color: 'var(--player-text)',
               fontFamily: 'var(--player-font-body, inherit)',
             }}
           >
-            {displayedText}
+            {formattedContent}
             {/* Typewriter cursor */}
             {!isComplete && (
-              <span className="inline-block w-0.5 h-5 ml-1 bg-current animate-pulse" />
+              <span className="inline-block w-0.5 h-5 ml-1 bg-current animate-pulse align-middle" />
             )}
           </div>
         )}

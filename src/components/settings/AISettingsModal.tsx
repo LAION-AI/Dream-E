@@ -41,6 +41,8 @@ import {
 } from '@services/nativeBridge';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { usePlayerStore } from '@/stores/usePlayerStore';
+import { GEMINI_VOICE_CATALOG, DEFAULT_NARRATOR_VOICE } from '@/utils/geminiVoices';
+import { previewGeminiVoice } from '@/services/ttsService';
 
 interface AntigravityModel {
   id: string;
@@ -90,7 +92,8 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const [imageModel, setImageModel] = useState('nano-banana-3');
   const [ttsProvider, setTtsProvider] = useState('openrouter');
   const [ttsModel, setTtsModel] = useState('google/gemini-3.8-flash-lite-tts');
-  const [ttsVoice, setTtsVoice] = useState('Zephyr');
+  const [ttsVoice, setTtsVoice] = useState(DEFAULT_NARRATOR_VOICE);
+  const [previewingVoice, setPreviewingVoice] = useState(false);
   const [asrProvider, setAsrProvider] = useState('openrouter');
   const [asrModel, setAsrModel] = useState('google/gemini-3.1-flash-lite');
   const [defaultImageStyle, setDefaultImageStyle] = useState('');
@@ -549,16 +552,47 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                 </div>
 
                 <div>
-                  <label className="block text-xs text-gray-400 mb-1">Narrator Voice</label>
-                  <select
-                    value={ttsVoice}
-                    onChange={(e) => setTtsVoice(e.target.value)}
-                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
-                  >
-                    {voices.map((v) => (
-                      <option key={v} value={v}>{v}</option>
-                    ))}
-                  </select>
+                  <label className="block text-xs text-gray-400 mb-1">Narrator Voice (character voices switch automatically)</label>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={ttsVoice}
+                      onChange={(e) => {
+                        setTtsVoice(e.target.value);
+                        updateTTS({ voice: e.target.value });
+                      }}
+                      className="flex-1 bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+                    >
+                      <optgroup label="Male Voices (Steady / Deep / Young)">
+                        {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'male').map((v) => (
+                          <option key={v.name} value={v.name}>{v.label}</option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Female Voices (Warm / Crisp / Mature)">
+                        {GEMINI_VOICE_CATALOG.filter((v) => v.gender === 'female').map((v) => (
+                          <option key={v.name} value={v.name}>{v.label}</option>
+                        ))}
+                      </optgroup>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={previewingVoice}
+                      onClick={async () => {
+                        setPreviewingVoice(true);
+                        try {
+                          await previewGeminiVoice(ttsVoice);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'Voice preview failed');
+                        } finally {
+                          setPreviewingVoice(false);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600/70 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1 disabled:opacity-50"
+                      title="Hear narrator voice preview"
+                    >
+                      {previewingVoice ? <Loader2 size={13} className="animate-spin" /> : <Volume2 size={13} />}
+                      <span>Test</span>
+                    </button>
+                  </div>
                 </div>
               </section>
 

@@ -15,7 +15,7 @@
  */
 
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Send, Loader2, Mic, MicOff, StickyNote, ImagePlus, X } from 'lucide-react';
+import { Send, Loader2, Mic, MicOff, StickyNote, ImagePlus, X, Zap } from 'lucide-react';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { useProjectStore } from '@/stores/useProjectStore';
 import { Modal } from '@components/common';
@@ -27,7 +27,9 @@ import { transcribeAudioBlob, pickSupportedAudioMime } from '@/services/asrServi
 
 interface OpenWorldInputProps {
   onSubmit: (action: string, attachedImages?: Array<{ base64: string; label: string }>) => void;
+  onQuickSubmit?: (action: string) => void;
   disabled: boolean;
+  quickGenerating?: boolean;
   placeholder?: string;
 }
 
@@ -38,7 +40,13 @@ type RecordingState = 'idle' | 'recording' | 'transcribing';
 // COMPONENT
 // =============================================================================
 
-export default function OpenWorldInput({ onSubmit, disabled, placeholder }: OpenWorldInputProps) {
+export default function OpenWorldInput({
+  onSubmit,
+  onQuickSubmit,
+  disabled,
+  quickGenerating = false,
+  placeholder,
+}: OpenWorldInputProps) {
   const [text, setText] = useState('');
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -58,17 +66,27 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
   const notes = useProjectStore((s) => s.currentProject?.notes || '');
   const updateNotes = useProjectStore((s) => s.updateNotes);
 
-  // Auto-focus when enabled
+  // Auto-focus only on desktop (prevents mobile soft keyboard from popping up uninvited)
   useEffect(() => {
-    if (!disabled && inputRef.current) {
+    if (!disabled && !quickGenerating && inputRef.current && window.innerWidth >= 1024) {
       inputRef.current.focus();
     }
-  }, [disabled]);
+  }, [disabled, quickGenerating]);
+
+  const busy = disabled || quickGenerating;
 
   const handleSubmit = () => {
     const trimmed = text.trim();
-    if (!trimmed || disabled) return;
+    if (!trimmed || busy) return;
     onSubmit(trimmed, attachedImages.length > 0 ? attachedImages : undefined);
+    setText('');
+    setAttachedImages([]);
+  };
+
+  const handleQuickSubmit = () => {
+    const trimmed = text.trim();
+    if (!trimmed || busy || !onQuickSubmit) return;
+    onQuickSubmit(trimmed);
     setText('');
     setAttachedImages([]);
   };
@@ -355,20 +373,46 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
             )}
           </button>
 
-          {/* Send button */}
+          {/* Quick Mode button (in-scene fast reply — no new scene or image!) */}
+          {onQuickSubmit && (
+            <button
+              onClick={handleQuickSubmit}
+              disabled={busy || !text.trim()}
+              className={`
+                p-2 rounded-lg transition-all
+                ${quickGenerating
+                  ? 'text-amber-300 bg-amber-500/25 animate-pulse cursor-wait'
+                  : busy
+                    ? 'text-white/20 cursor-not-allowed'
+                    : text.trim()
+                      ? 'text-amber-100 bg-amber-500/85 hover:bg-amber-400/90 shadow-lg shadow-amber-500/25'
+                      : 'text-amber-300/60 hover:text-amber-200 hover:bg-amber-500/10'
+                }
+              `}
+              title="Quick Reply (stay in this scene — fast NPC/narrator response + voice, no new image)"
+            >
+              {quickGenerating ? (
+                <Loader2 size={18} className="animate-spin" />
+              ) : (
+                <Zap size={18} />
+              )}
+            </button>
+          )}
+
+          {/* Send button (full new scene + new image) */}
           <button
             onClick={handleSubmit}
-            disabled={disabled || !text.trim()}
+            disabled={busy || !text.trim()}
             className={`
               p-2 rounded-lg transition-all
-              ${disabled
+              ${busy
                 ? 'text-white/20 cursor-not-allowed'
                 : text.trim()
                   ? 'text-white bg-purple-600/80 hover:bg-purple-500/80 shadow-lg shadow-purple-500/20'
                   : 'text-white/30 hover:text-white/50'
               }
             `}
-            title="Send (Enter)"
+            title="New Scene (Enter — full continuation + new scene image)"
           >
             {disabled ? (
               <Loader2 size={18} className="animate-spin" />
@@ -388,8 +432,12 @@ export default function OpenWorldInput({ onSubmit, disabled, placeholder }: Open
       {asrError && (
         <p className="text-[11px] text-red-400 mt-1 text-center">{asrError}</p>
       )}
-      <p className="text-[10px] text-white/30 mt-1 text-center">
-        Open World Mode — type, paste a scenario, or tap the mic to speak
+      <p className="text-[10px] text-white/35 mt-1 text-center">
+        {quickGenerating
+          ? '⚡ Generating quick in-scene reply...'
+          : onQuickSubmit
+            ? '⚡ Quick reply (same scene) · ➤ New scene & image · 🎤 Voice'
+            : 'Open World Mode — type, paste a scenario, or tap the mic to speak'}
       </p>
 
       {/* ── Notes Modal ── */}
