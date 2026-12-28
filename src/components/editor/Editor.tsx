@@ -610,28 +610,71 @@ function EditorInner() {
   }, []);
 
   /**
-   * Focus & center camera cleanly on a target node (default: latest/deepest scene).
-   * On mobile, offsets slightly downward so the node sits squarely in the visible
-   * upper area right above the floating Quick-Play card.
+   * Focus & zoom out smoothly to frame the target scene PLUS the last ~4 preceding
+   * scenes (and nearby sibling branches) so the player immediately sees the latest
+   * turn in context instead of snapping back to Scene 1!
    */
   const focusCameraOnNode = useCallback((targetNode: any, zoomLevel?: number) => {
     if (!targetNode) return;
-    const rfNode: any = reactFlow.getNodes().find((n: any) => n.id === targetNode.id);
+    const proj = useProjectStore.getState().currentProject;
+    const allRfNodes: any[] = reactFlow.getNodes();
+    const rfIds = new Set(allRfNodes.map((n: any) => n.id));
+
+    // Walk backward up to 4 ancestor turns from targetNode so we frame the recent tail
+    const recentIds: string[] = [];
+    const seen = new Set<string>();
+    const addId = (id: string) => {
+      if (!seen.has(id) && rfIds.has(id)) {
+        seen.add(id);
+        recentIds.push(id);
+      }
+    };
+    addId(targetNode.id);
+
+    if (proj && proj.edges.length > 0 && zoomLevel === undefined) {
+      let curId = targetNode.id;
+      for (let step = 0; step < 4; step++) {
+        const inEdge = proj.edges.find((e) => e.target === curId && e.source !== curId);
+        if (!inEdge) break;
+        addId(inEdge.source);
+        // Also include sibling branches off the last 2 parent turns so branches are visible!
+        if (step < 2) {
+          const siblings = proj.edges.filter((e) => e.source === inEdge.source && e.target !== curId);
+          for (const sib of siblings.slice(0, 2)) addId(sib.target);
+        }
+        curId = inEdge.source;
+      }
+    }
+
+    selectNode(targetNode.id);
+
+    if (recentIds.length >= 2 && zoomLevel === undefined) {
+      reactFlow.fitView({
+        nodes: recentIds.map((id) => ({ id })),
+        padding: isMobile ? 0.24 : 0.26,
+        maxZoom: isMobile ? 0.54 : 0.72,
+        minZoom: 0.22,
+        duration: 320,
+      });
+      return;
+    }
+
+    const rfNode: any = allRfNodes.find((n: any) => n.id === targetNode.id);
     const pos = rfNode?.position ?? targetNode.position ?? { x: 0, y: 0 };
     const w = rfNode?.measured?.width ?? rfNode?.width ?? 260;
     const h = rfNode?.measured?.height ?? rfNode?.height ?? 160;
-    const zoom = zoomLevel ?? (isMobile ? 0.82 : 0.85);
+    const zoom = zoomLevel ?? (isMobile ? 0.56 : 0.72);
     const x = pos.x + w / 2;
-    const y = pos.y + h / 2 + (isMobile ? 110 : 0);
-    reactFlow.setCenter(x, y, { zoom, duration: 300 });
-    selectNode(targetNode.id);
+    const y = pos.y + h / 2 + (isMobile ? 90 : 0);
+    reactFlow.setCenter(x, y, { zoom, duration: 320 });
   }, [isMobile, reactFlow, selectNode]);
 
   /**
-   * Focus on the latest/active scene node whenever entering the scene graph.
+   * Focus on the latest/active scene node (zoomed out to show recent turns)
+   * whenever entering the scene graph.
    * Priority:
    *   1. focusNodeId from editor store (e.g. scene we just came from)
-   *   2. Deepest / latest scene node in the story graph
+   *   2. Deepest / latest scene node at the tip of the longest branch
    */
   const focusConsumedRef = useRef(false);
   useEffect(() => {
@@ -659,14 +702,20 @@ function EditorInner() {
     if (!targetNode) return;
 
     const target = targetNode;
-    // Wait briefly for React Flow to measure node sizes, then focus & mark consumed
-    // ONLY when the callback actually executes (never cancel-and-skip!).
-    const timer = setTimeout(() => {
+    // Focus once React Flow has mounted nodes, plus a second pass after DOM node
+    // measurement settles so mobile WebViews never drift back to Scene 1!
+    const t1 = setTimeout(() => {
+      focusCameraOnNode(target);
+    }, 180);
+    const t2 = setTimeout(() => {
       focusConsumedRef.current = true;
       focusCameraOnNode(target);
       if (focusNodeId) setFocusNodeId(null);
-    }, 220);
-    return () => clearTimeout(timer);
+    }, 520);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
   }, [projectNodes, nodes.length, focusCameraOnNode, findDeepestSceneNode]);
 
   /**
@@ -1803,7 +1852,7 @@ function EditorInner() {
             onDragOver={onDragOver}
             nodeTypes={nodeTypes}
             {...{ edgeTypes } as any}
-            fitView={!latestSceneNode}
+            fitView={false}
             snapToGrid={preferences.snapToGrid}
             snapGrid={[preferences.gridSize, preferences.gridSize]}
             defaultEdgeOptions={{

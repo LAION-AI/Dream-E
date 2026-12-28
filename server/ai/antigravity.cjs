@@ -449,7 +449,6 @@ async function agyGenerateImage({
       try {
         const args = [
           '--model', 'gemini-helium-low',
-          '--effort', 'none',
           '--output-format', 'json',
           '--dangerously-skip-permissions',
           '--disable-slash-commands',

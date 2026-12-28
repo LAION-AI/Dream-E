@@ -23,7 +23,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 
-const { getDb, saveDb } = require('../db.cjs');
+const { getDb, saveDb, ASSETS_DIR } = require('../db.cjs');
 const { encrypt, decrypt, getMasterKey } = require('../utils/crypto.cjs');
 const { checkQuota } = require('./quotaCheck.cjs');
 const { logUsage } = require('./usageLogger.cjs');
@@ -307,6 +307,30 @@ function compactRefDataUrl(dataUrl, maxDim = 896) {
   });
 }
 
+/**
+ * Read a server-stored asset directly off local disk (after verifying user ownership)
+ * so mobile clients can pass lightweight `{ assetId, label }` references instead of
+ * uploading 10-15 MB of raw base64 images over cellular/Wi-Fi!
+ */
+function readOwnedAssetAsDataUrl(db, userId, rawAssetId) {
+  if (!rawAssetId || typeof rawAssetId !== 'string') return null;
+  const assetId = rawAssetId.startsWith('asset:') ? rawAssetId.slice(6) : rawAssetId;
+  if (!assetId || assetId.includes('..') || assetId.includes('/') || assetId.includes('\\')) return null;
+
+  const res = db.exec('SELECT id, project_id, mime_type FROM assets WHERE id = ?', [assetId]);
+  if (!res.length || !res[0].values.length) return null;
+  const [id, projectId, mimeType] = res[0].values[0];
+
+  const projRes = db.exec('SELECT user_id FROM projects WHERE id = ?', [projectId]);
+  if (!projRes.length || !projRes[0].values.length || projRes[0].values[0][0] !== userId) return null;
+
+  const filePath = path.join(ASSETS_DIR, projectId, `${id}.bin`);
+  if (!fs.existsSync(filePath)) return null;
+  const buf = fs.readFileSync(filePath);
+  const mime = (mimeType && mimeType.startsWith('image/')) ? mimeType : 'image/jpeg';
+  return `data:${mime};base64,${buf.toString('base64')}`;
+}
+
 // ---------------------------------------------------------------------------
 // POST /generate-image — Image Generation (Scenes, Portraits, Style Sheets)
 // ---------------------------------------------------------------------------
@@ -336,6 +360,7 @@ router.post('/generate-image', async (req, res) => {
       aspectRatio = null,
       referenceImages = [],
       previousSceneImage = null,
+      previousSceneAssetId = null,
       mode = 'scene', // 'scene' | 'portrait' | 'stylesheet'
       providerOverride = null,
       modelOverride = null,
@@ -350,30 +375,47 @@ router.post('/generate-image', async (req, res) => {
     const apiKey = rt.imageApiKey;
     const endpoint = rt.imageEndpoint;
 
-    // Normalize reference images: accept string[] OR { dataUrl, label }[]
+    // Normalize reference images: accept string[] OR { dataUrl, label }[] OR zero-upload { assetId, label }[]!
+    // Cap at 5 refs so multi-character scenes stay blazing fast (~4-6s) and crisp.
     const normalizedRefs = [];
-    for (let i = 0; i < (referenceImages || []).length; i++) {
+    for (let i = 0; i < (referenceImages || []).length && normalizedRefs.length < 5; i++) {
       const r = referenceImages[i];
       if (typeof r === 'string' && r.startsWith('data:image/')) {
         normalizedRefs.push({ dataUrl: r, label: `Reference #${i + 1}` });
-      } else if (r && typeof r === 'object' && typeof r.dataUrl === 'string' && r.dataUrl.startsWith('data:image/')) {
-        normalizedRefs.push({ dataUrl: r.dataUrl, label: r.label || `Reference #${i + 1}` });
+      } else if (typeof r === 'string' && r.startsWith('asset:')) {
+        const localUrl = readOwnedAssetAsDataUrl(db, userId, r);
+        if (localUrl) normalizedRefs.push({ dataUrl: localUrl, label: `Reference #${i + 1}` });
+      } else if (r && typeof r === 'object') {
+        if (typeof r.assetId === 'string' && r.assetId.trim()) {
+          const localUrl = readOwnedAssetAsDataUrl(db, userId, r.assetId.trim());
+          if (localUrl) {
+            normalizedRefs.push({ dataUrl: localUrl, label: r.label || `Reference #${i + 1}` });
+            continue;
+          }
+        }
+        if (typeof r.dataUrl === 'string' && r.dataUrl.startsWith('data:image/')) {
+          normalizedRefs.push({ dataUrl: r.dataUrl, label: r.label || `Reference #${i + 1}` });
+        }
       }
     }
 
-    const rawPrevSceneDataUrl = (typeof previousSceneImage === 'string' && previousSceneImage.startsWith('data:image/'))
-      ? previousSceneImage
-      : null;
+    let rawPrevSceneDataUrl = null;
+    if (typeof previousSceneAssetId === 'string' && previousSceneAssetId.trim()) {
+      rawPrevSceneDataUrl = readOwnedAssetAsDataUrl(db, userId, previousSceneAssetId.trim());
+    }
+    if (!rawPrevSceneDataUrl && typeof previousSceneImage === 'string' && previousSceneImage.startsWith('data:image/')) {
+      rawPrevSceneDataUrl = previousSceneImage;
+    }
 
-    // Compact oversized reference images + previous scene image in PARALLEL (shaves seconds off upload & vision encoding)
+    // Compact oversized reference images + previous scene image in PARALLEL (max 768px JPEG)
     const [compactedRefs, prevSceneDataUrl] = await Promise.all([
       Promise.all(
         normalizedRefs.map(async (ref) => ({
           label: ref.label,
-          dataUrl: await compactRefDataUrl(ref.dataUrl, 896),
+          dataUrl: await compactRefDataUrl(ref.dataUrl, 768),
         }))
       ),
-      rawPrevSceneDataUrl ? compactRefDataUrl(rawPrevSceneDataUrl, 896) : Promise.resolve(null),
+      rawPrevSceneDataUrl ? compactRefDataUrl(rawPrevSceneDataUrl, 768) : Promise.resolve(null),
     ]);
 
     const effAspect = aspectRatio || (
@@ -414,14 +456,17 @@ router.post('/generate-image', async (req, res) => {
         contentParts.push({ type: 'image_url', image_url: { url: ref.dataUrl } });
       }
       if (prevSceneDataUrl) {
-        contentParts.push({ type: 'text', text: '[Previous Scene Image — keep visual continuity of location, lighting & framing]' });
+        contentParts.push({
+          type: 'text',
+          text: '[Previous Scene Reference — preserve ONLY the location architecture, ambient lighting palette, and room continuity. DO NOT copy the exact same static framing or pose! Compose a FRESH, DYNAMIC NEW 35mm CAMERA ANGLE, SHOT DISTANCE, AND CHARACTER POSES vividly depicting the new beat below.]',
+        });
         contentParts.push({ type: 'image_url', image_url: { url: prevSceneDataUrl } });
       }
       const modePrefix = mode === 'stylesheet'
         ? 'Generate an ultra-photorealistic 4-view full-body studio casting turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background matching the reference portrait face, hair, body build, and outfit exactly: '
         : compactedRefs.length > 0
-          ? 'Generate an ultra-photorealistic cinema still strictly matching the faces, hairstyles, builds, outfits, objects, and location from the labeled reference image(s) above: '
-          : 'Generate an ultra-photorealistic cinema still: ';
+          ? 'Generate a FRESH, NEW ultra-photorealistic 35mm theatrical cinema still (new camera angle & framing for this exact story moment!) while strictly matching the faces, hairstyles, builds, outfits, and location from the labeled reference image(s) above: '
+          : 'Generate an ultra-photorealistic 35mm theatrical cinema still: ';
       contentParts.push({ type: 'text', text: `${modePrefix}${prompt}` });
 
       try {

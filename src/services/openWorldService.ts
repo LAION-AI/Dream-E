@@ -18,7 +18,6 @@
 import { buildOpenWorldContext } from './openWorldContext';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { blobUrlToBase64, registerBlob } from '@/utils/blobCache';
-import { ensureAssetBlobUrl } from '@/db/projectsDB';
 import { authFetch } from '@services/authService';
 import { resolveApiUrl, isVaultUrl, vaultAssetIdFromUrl, vaultGetDataUrl } from '@services/nativeBridge';
 import type { Project, Entity } from '@/types';
@@ -56,7 +55,8 @@ export interface NewEntitySpec {
 }
 
 export interface LabeledReferenceImage {
-  dataUrl: string;
+  dataUrl?: string;
+  assetId?: string;
   label: string;
 }
 
@@ -320,11 +320,43 @@ function parseOpenWorldResponse(
 
 const MAX_IMAGE_RETRIES = 3;
 
+/**
+ * Fast client-side canvas JPEG compactor for non-server (local blob/dataUrl) reference images.
+ * Shrinks multi-MB PNGs down to ~40-70KB JPEGs right on the phone so uploads never stall or abort!
+ */
+async function compactDataUrlOnClient(dataUrl: string, maxDim = 768): Promise<string> {
+  if (!dataUrl || !dataUrl.startsWith('data:image/') || dataUrl.length < 180_000) return dataUrl;
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return dataUrl;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const w = Math.max(1, Math.round((img.width || maxDim) * scale));
+        const h = Math.max(1, Math.round((img.height || maxDim) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return resolve(dataUrl);
+        ctx.drawImage(img, 0, 0, w, h);
+        const compressed = canvas.toDataURL('image/jpeg', 0.80);
+        resolve(compressed.length < dataUrl.length ? compressed : dataUrl);
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 async function generateImage(
   prompt: string,
   onStatus: (status: OpenWorldStatus) => void,
   referenceImages: Array<string | LabeledReferenceImage> = [],
-  previousSceneImage?: string | null
+  previousSceneImage?: string | null,
+  previousSceneAssetId?: string | null
 ): Promise<string | undefined> {
   const settings = useImageGenStore.getState();
 
@@ -332,16 +364,24 @@ async function generateImage(
   const styleTag = settings.defaultImageStyle?.trim();
   const fullPrompt = styleTag ? `${prompt}. Style: ${styleTag}` : prompt;
 
-  // Server-managed AI routing handles Antigravity Subscription, OpenRouter, and Gemini keys.
+  const activeModel = settings.provider === 'gemini'
+    ? (settings.geminiImageModel || settings.model || undefined)
+    : (settings.model || undefined);
+  const shortModelLabel = activeModel
+    ? activeModel.replace(/^google\/gemini-/, '').replace(/^google\//, '')
+    : (settings.provider || 'auto');
+
+  // Server-managed AI routing handles OpenRouter, Antigravity Subscription, and Gemini keys.
   const genStart = Date.now();
+  const hasPrev = !!(previousSceneAssetId || previousSceneImage);
 
   for (let attempt = 1; attempt <= MAX_IMAGE_RETRIES; attempt++) {
     const attemptStart = Date.now();
     onStatus({
       phase: 'generating_image',
       detail: attempt === 1
-        ? `Generating scene image (${referenceImages.length} refs${previousSceneImage ? ' + prev scene' : ''})...`
-        : `Retry ${attempt}/${MAX_IMAGE_RETRIES}...`,
+        ? `Generating image (${shortModelLabel}, ${referenceImages.length} refs${hasPrev ? ' + prev' : ''})...`
+        : `Retry ${attempt}/${MAX_IMAGE_RETRIES} (${shortModelLabel})...`,
       attempt,
     });
 
@@ -355,9 +395,10 @@ async function generateImage(
           height: 720,
           mode: 'scene',
           referenceImages,
-          previousSceneImage: previousSceneImage || undefined,
+          previousSceneImage: previousSceneAssetId ? undefined : (previousSceneImage || undefined),
+          previousSceneAssetId: previousSceneAssetId || undefined,
           providerOverride: settings.provider || undefined,
-          modelOverride: settings.provider === 'gemini' ? (settings.geminiImageModel || settings.model || undefined) : (settings.model || undefined),
+          modelOverride: activeModel,
         }),
       });
 
@@ -390,10 +431,11 @@ async function generateImage(
       const data = await res.json();
       if (data.dataUrl) {
         const totalElapsed = ((Date.now() - genStart) / 1000).toFixed(1);
-        console.log(`[OpenWorld] Image generated on attempt ${attempt} in ${totalElapsed}s (${settings.provider}, ${referenceImages.length} ref images sent)`);
+        const usedModel = String(data.model || shortModelLabel).replace(/^google\/gemini-/, '').replace(/^google\//, '');
+        console.log(`[OpenWorld] Image generated on attempt ${attempt} in ${totalElapsed}s (${data.provider || settings.provider}/${data.model || activeModel}, ${referenceImages.length} refs)`);
         onStatus({
           phase: 'generating_image',
-          detail: `Scene image ready (${totalElapsed}s${attempt > 1 ? `, attempt ${attempt}` : ''})`,
+          detail: `Image ready · ${usedModel} (${totalElapsed}s)`,
           attempt,
         });
         return data.dataUrl;
@@ -1132,40 +1174,43 @@ export function generateOpenWorldScene(
       }
 
       // ── Step 5: Generate right-screen scene image with character portraits,
-      //            character style sheets, object/location refs & optional previous scene ──
+      //            style sheets & optional previous scene — ZERO 15MB mobile uploads!
+      //            Uses lightweight server-side `assetId` refs whenever available and
+      //            compacts any client-only blob/dataUrl refs down to ~45KB JPEG. ──
       if (!shouldReuseImage && imagePrompt) {
-        const rawLabeledRefs: Array<{ src: string; label: string }> = [];
+        const MAX_SCENE_REFS = 5;
+        const primaryPortraitRefs: Array<{ src: string; label: string }> = [];
+        const secondaryStyleRefs: Array<{ src: string; label: string }> = [];
         const seenIds = new Set<string>();
 
         const addEntityRefs = (eid: string) => {
           if (seenIds.has(eid)) return;
           seenIds.add(eid);
           const entity = project.entities?.find(e => e.id === eid);
-          const catLabel = entity?.category === 'character'
+          if (!entity || entity.category === 'concept') return;
+          const catLabel = entity.category === 'character'
             ? (entity.isPlayerCharacter ? 'Player Character' : 'Character')
-            : entity?.category === 'location'
+            : entity.category === 'location'
               ? 'Location'
-              : entity?.category === 'object'
-                ? 'Object'
-                : 'Entity';
-          const name = entity?.name || eid;
+              : 'Object';
+          const name = entity.name || eid;
 
-          // 1) Portrait / main reference image
+          // 1) Portrait / main reference image (highest priority)
           if (newlyGeneratedRefImages.has(eid)) {
-            rawLabeledRefs.push({
+            primaryPortraitRefs.push({
               src: newlyGeneratedRefImages.get(eid)!,
               label: `${catLabel} Portrait Reference: ${name}`,
             });
-          } else if (entity?.referenceImage) {
-            rawLabeledRefs.push({
+          } else if (entity.referenceImage) {
+            primaryPortraitRefs.push({
               src: entity.referenceImage,
               label: `${catLabel} Portrait Reference: ${name}`,
             });
           }
 
-          // 2) Character Style Sheet (multi-angle turnaround showing full body build & outfit)
-          if (entity?.styleSheetImage) {
-            rawLabeledRefs.push({
+          // 2) Character Style Sheet (secondary — included when ref budget permits!)
+          if (entity.styleSheetImage) {
+            secondaryStyleRefs.push({
               src: entity.styleSheetImage,
               label: `${catLabel} Style Sheet / Full-Body Turnaround: ${name}`,
             });
@@ -1177,24 +1222,38 @@ export function generateOpenWorldScene(
           for (const eid of metadata.presentEntityIds) addEntityRefs(eid);
         }
 
-        // Also include entities linked to current scene if continuing in the same setting
+        // Only pull current scene's linked entities if presentEntityIds was sparse (<3)
         const currentNode = project.nodes.find(n => n.id === session.currentNodeId);
         const nodeData = currentNode?.data as Record<string, unknown> | undefined;
-        const currentLinkedIds = [
-          ...((nodeData?.linkedCharacters as string[]) || []),
-          ...((nodeData?.linkedLocations as string[]) || []),
-          ...((nodeData?.linkedObjects as string[]) || []),
-          ...((nodeData?.linkedConcepts as string[]) || []),
-        ];
-        if (metadata.usePreviousSceneImage !== false) {
+        if (primaryPortraitRefs.length < 3 && metadata.usePreviousSceneImage !== false) {
+          const currentLinkedIds = [
+            ...((nodeData?.linkedCharacters as string[]) || []),
+            ...((nodeData?.linkedLocations as string[]) || []),
+            ...((nodeData?.linkedObjects as string[]) || []),
+          ];
           for (const eid of currentLinkedIds) addEntityRefs(eid);
         }
 
-        const resolveToDataUrl = async (img: string): Promise<string | null> => {
+        // Combine portraits first + remaining slots for style sheets (strictly capped at MAX_SCENE_REFS = 5)
+        const rawLabeledRefs = [...primaryPortraitRefs, ...secondaryStyleRefs].slice(0, MAX_SCENE_REFS);
+
+        const resolveToRefPayload = async (
+          img: string,
+          label: string
+        ): Promise<LabeledReferenceImage | null> => {
           if (!img) return null;
-          if (img.startsWith('data:image/')) return img;
+          // FAST PATH (ZERO mobile upload!): pass server-stored asset ID directly!
+          if (img.startsWith('asset:')) {
+            return { assetId: img.slice(6), label };
+          }
           if (isVaultUrl(img)) {
-            return vaultGetDataUrl(vaultAssetIdFromUrl(img));
+            const aid = vaultAssetIdFromUrl(img);
+            if (aid) return { assetId: aid, label };
+            const dataUrl = await vaultGetDataUrl(aid);
+            return dataUrl ? { dataUrl: await compactDataUrlOnClient(dataUrl, 768), label } : null;
+          }
+          if (img.startsWith('data:image/')) {
+            return { dataUrl: await compactDataUrlOnClient(img, 768), label };
           }
           if (img.startsWith('blob:')) {
             let base64 = await blobUrlToBase64(img);
@@ -1202,56 +1261,47 @@ export function generateOpenWorldScene(
               await new Promise(r => setTimeout(r, 100));
               base64 = await blobUrlToBase64(img);
             }
-            return base64 || null;
-          }
-          // Lazy `asset:<id>` reference — resolve via Vault/IndexedDB cache first, server fallback second!
-          if (img.startsWith('asset:')) {
-            const resolvedUrl = await ensureAssetBlobUrl(img, project.id);
-            if (resolvedUrl) {
-              if (isVaultUrl(resolvedUrl)) {
-                return vaultGetDataUrl(vaultAssetIdFromUrl(resolvedUrl));
-              }
-              const base64 = await blobUrlToBase64(resolvedUrl);
-              if (base64) return base64;
-            }
+            return base64 ? { dataUrl: await compactDataUrlOnClient(base64, 768), label } : null;
           }
           return null;
         };
 
-        // Resolve ALL entity reference images + optional previous scene image in PARALLEL
+        // Check if previous scene image is already stored on server (`asset:<id>` or vault URL)
         const isDreamRoomStart = currentSceneImage?.includes('dreamroom');
         const shouldSendPrev = metadata.usePreviousSceneImage === true && !!currentSceneImage && !isDreamRoomStart;
+        const rawNodeBg = typeof nodeData?.backgroundImage === 'string' ? nodeData.backgroundImage : '';
+        let prevSceneAssetId: string | null = null;
+        if (shouldSendPrev) {
+          if (rawNodeBg.startsWith('asset:')) {
+            prevSceneAssetId = rawNodeBg.slice(6);
+          } else if (currentSceneImage && isVaultUrl(currentSceneImage)) {
+            prevSceneAssetId = vaultAssetIdFromUrl(currentSceneImage) || null;
+          }
+        }
 
-        const [resolvedRefs, prevSceneBase64] = await Promise.all([
+        // Resolve ALL refs + optional client-only prev scene in PARALLEL
+        const [resolvedRefs, prevSceneRef] = await Promise.all([
           Promise.all(
-            rawLabeledRefs.map(async (item) => {
-              const dataUrl = await resolveToDataUrl(item.src);
-              if (!dataUrl) {
-                console.warn(`[OpenWorld] Ref image skipped (unresolvable): ${item.label}`);
-                return null;
-              }
-              return { dataUrl, label: item.label };
-            })
+            rawLabeledRefs.map((item) => resolveToRefPayload(item.src, item.label))
           ),
-          shouldSendPrev && currentSceneImage
-            ? resolveToDataUrl(currentSceneImage)
+          shouldSendPrev && !prevSceneAssetId && currentSceneImage
+            ? resolveToRefPayload(currentSceneImage, 'Previous Scene')
             : Promise.resolve(null),
         ]);
 
         const refImages: LabeledReferenceImage[] = resolvedRefs.filter(
           (r): r is LabeledReferenceImage => r !== null
         );
-        if (prevSceneBase64) {
-          console.log('[OpenWorld] Including previous scene image for visual continuity');
+        const prevSceneBase64 = prevSceneRef?.dataUrl || null;
+        if (prevSceneRef?.assetId && !prevSceneAssetId) {
+          prevSceneAssetId = prevSceneRef.assetId;
+        }
+        if (prevSceneAssetId || prevSceneBase64) {
+          console.log(`[OpenWorld] Including previous scene reference (${prevSceneAssetId ? 'zero-upload assetId' : 'compacted JPEG'}) for location continuity`);
         }
 
         const imgStart = Date.now();
-        onStatus({
-          phase: 'generating_image',
-          detail: `Generating scene image (${refImages.length} refs${prevSceneBase64 ? ' + prev scene' : ''})...`,
-        });
-
-        generateImage(imagePrompt, onStatus, refImages, prevSceneBase64).then((url) => {
+        generateImage(imagePrompt, onStatus, refImages, prevSceneBase64, prevSceneAssetId).then((url) => {
           const imgMs = Date.now() - imgStart;
           if (url && onImageReady) {
             const totalMs = Date.now() - pipelineStart;

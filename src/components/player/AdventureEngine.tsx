@@ -34,7 +34,7 @@
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom';
-import { ArrowLeft, Undo2, Settings, Volume2, VolumeX, ChevronDown, ChevronUp, GripHorizontal, GripVertical, MoveVertical, Pencil, Brain, FileText, Lightbulb, Eye, BookOpen, Home, Users, Sparkles, Columns, Maximize2, X, GitBranch } from 'lucide-react';
+import { ArrowLeft, Undo2, Redo2, FastForward, Settings, Volume2, VolumeX, ChevronDown, ChevronUp, GripHorizontal, GripVertical, MoveVertical, Pencil, Brain, FileText, Lightbulb, Eye, BookOpen, Home, Users, Sparkles, Columns, Maximize2, X, GitBranch } from 'lucide-react';
 import { Howl } from 'howler';
 import { usePlayerStore } from '@stores/usePlayerStore';
 import { useProjectStore, suppressHistoryRecording, cancelPendingAutoSave } from '@stores/useProjectStore';
@@ -124,6 +124,11 @@ export default function AdventureEngine() {
   // Stores cleanup functions for active drag operations so they can be
   // removed on unmount even if the user is mid-drag when navigating away.
   const activeDragCleanupRef = useRef<Array<() => void>>([]);
+
+  // In-player forward/redo stack so the player can step back & forth along branches
+  // and branch from any earlier scene without ever leaving Play Mode!
+  const [forwardStack, setForwardStack] = useState<string[]>([]);
+  const [branchMenuOpen, setBranchMenuOpen] = useState(false);
 
   // Open World state
   const [owStatuses, setOwStatuses] = useState<OpenWorldStatus[]>([]);
@@ -1879,10 +1884,15 @@ export default function AdventureEngine() {
         label,
       }));
 
-      // Position the new node to the right of the current one
+      // Position the new node to the right of the current one, neatly offsetting sibling
+      // branches vertically so branched timelines never overlap in the Scene Graph!
       const currentNode = proj.nodes.find((n) => n.id === sourceNodeId);
       const baseX = currentNode?.position?.x ?? 400;
       const baseY = currentNode?.position?.y ?? 300;
+      const existingSiblingCount = proj.edges.filter((e) => e.source === sourceNodeId).length;
+      const branchYOffset = existingSiblingCount === 0
+        ? 0
+        : (existingSiblingCount % 2 === 1 ? 1 : -1) * Math.ceil(existingSiblingCount / 2) * 230;
 
       // ── Build entity link fields from presentEntityIds and entityLinks ──
       const linkedCharacters: string[] = [];
@@ -1912,7 +1922,7 @@ export default function AdventureEngine() {
       const newNode: StoryNode = {
         id: newNodeId,
         type: 'scene',
-        position: { x: baseX + 350, y: baseY + Math.random() * 100 - 50 },
+        position: { x: baseX + 360, y: baseY + branchYOffset },
         label: result.speakerName !== 'Narrator'
           ? `${result.speakerName}: ${result.sceneText.slice(0, 30)}...`
           : result.sceneText.slice(0, 40) + '...',
@@ -2008,9 +2018,11 @@ export default function AdventureEngine() {
         constructedSystemPrompt: result.constructedSystemPrompt,
       });
 
-      // Clear the action refs now that the node is persisted
+      // Clear the action refs & forward stack now that a new branch/scene is created
       owCustomActionRef.current = null;
       owExistingChoiceRef.current = null;
+      setForwardStack([]);
+      setBranchMenuOpen(false);
 
       console.log(`[AdventureEngine] OW scene node persisted: ${newNodeId}, edge from ${sourceNodeId} via ${sourceChoiceId}`);
       logHeap('After persistOwSceneNode');
@@ -2995,37 +3007,175 @@ export default function AdventureEngine() {
     });
   }, []);
 
-  /**
-   * Go back to the previous scene without leaving play mode.
-   * Uses session.history (array of previously visited node IDs).
-   */
-  const handleGoBackScene = useCallback(() => {
-    if (!session || !project || session.history.length === 0) return;
+  // ── Graph-Aware Back / Forward & In-Player Branching Helpers ──
+  const liveGraphProject = useProjectStore((s) => s.currentProject) || project;
 
-    // Cancel any in-progress generation
+  const getParentSceneId = useCallback((proj: Project | null, nodeId: string | undefined): string | null => {
+    if (!proj || !nodeId) return null;
+    // Prefer session.history if its last entry is a valid different scene node
+    if (session && session.history.length > 0) {
+      const lastHist = session.history[session.history.length - 1];
+      if (lastHist && lastHist !== nodeId && proj.nodes.some((n) => n.id === lastHist && n.type === 'scene')) {
+        return lastHist;
+      }
+    }
+    // Otherwise walk incoming edges in the story graph (works even after cold app restart!)
+    const visited = new Set<string>([nodeId]);
+    const queue: string[] = [nodeId];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const incoming = proj.edges.filter((e) => e.target === cur && e.source !== cur);
+      for (const edge of incoming) {
+        if (visited.has(edge.source)) continue;
+        visited.add(edge.source);
+        const srcNode = proj.nodes.find((n) => n.id === edge.source);
+        if (srcNode?.type === 'scene') return srcNode.id;
+        if (srcNode) queue.push(srcNode.id);
+      }
+    }
+    return null;
+  }, [session]);
+
+  const getChildScenes = useCallback((proj: Project | null, nodeId: string | undefined): Array<{ nodeId: string; label: string }> => {
+    if (!proj || !nodeId) return [];
+    const srcNode = proj.nodes.find((n) => n.id === nodeId);
+    const srcChoices = ((srcNode?.data as any)?.choices as Array<{ id: string; label?: string }>) || [];
+    const outgoing = proj.edges.filter((e) => e.source === nodeId && e.target !== nodeId);
+    const seen = new Set<string>();
+    const results: Array<{ nodeId: string; label: string }> = [];
+
+    for (const edge of outgoing) {
+      // Walk past any non-scene nodes if needed
+      let targetId = edge.target;
+      const targetNode = proj.nodes.find((n) => n.id === targetId);
+      if (!targetNode || targetNode.type !== 'scene' || seen.has(targetId)) continue;
+      seen.add(targetId);
+      const choiceObj = srcChoices.find((c) => c.id === edge.sourceHandle);
+      const label =
+        (choiceObj?.label && String(choiceObj.label).trim()) ||
+        (targetNode.data as any)?.playerAction ||
+        targetNode.label ||
+        'Next scene';
+      results.push({ nodeId: targetId, label: String(label).slice(0, 48) });
+    }
+    return results;
+  }, []);
+
+  const navigateToGraphScene = useCallback((targetNodeId: string, opts?: { pushForward?: string; nextForwardStack?: string[]; pushHistory?: string; popHistory?: boolean }) => {
+    if (!session || !liveGraphProject) return;
+
+    // Cancel any in-progress generation cleanly
     if (owAbortRef.current) owAbortRef.current();
     setOwGenerating(false);
     setOwPendingResult(null);
     owPendingNodeRef.current = null;
     setOwStreamText('');
     setOwStatuses([]);
+    setBranchMenuOpen(false);
     stopTTS();
 
-    // Pop the last node from history
-    const prevNodeId = session.history[session.history.length - 1];
-    const newHistory = session.history.slice(0, -1);
+    // Update forward stack
+    if (opts?.nextForwardStack !== undefined) {
+      setForwardStack(opts.nextForwardStack);
+    } else if (opts?.pushForward) {
+      setForwardStack((prev) => [opts.pushForward!, ...prev.filter((id) => id !== opts.pushForward)]);
+    }
 
-    // Update session history (remove the last entry)
+    // Update player session history + currentNodeId
+    const curHist = session.history || [];
+    let nextHist = curHist;
+    if (opts?.popHistory) {
+      nextHist = curHist.length > 0 && curHist[curHist.length - 1] === targetNodeId
+        ? curHist.slice(0, -1)
+        : curHist;
+    } else if (opts?.pushHistory) {
+      nextHist = [...curHist, opts.pushHistory];
+    }
+
+    lastProcessedNodeRef.current = targetNodeId;
     usePlayerStore.setState((state) => ({
-      session: state.session ? { ...state.session, history: newHistory, currentNodeId: prevNodeId } : state.session,
+      session: state.session ? { ...state.session, history: nextHist, currentNodeId: targetNodeId } : state.session,
     }));
 
-    // Re-process the previous node to display it
-    const latestProject = useProjectStore.getState().currentProject || project;
-    processNode(latestProject, prevNodeId);
+    processNode(liveGraphProject, targetNodeId);
+    autosave().catch(() => {});
+    console.log(`[AdventureEngine] In-player navigation → ${targetNodeId}`);
+  }, [session, liveGraphProject, processNode, stopTTS, autosave]);
 
-    console.log(`[AdventureEngine] Went back to scene: ${prevNodeId}`);
-  }, [session, project, processNode, stopTTS]);
+  /**
+   * Step BACK to the previous scene along the current branch (works even after cold restart!).
+   */
+  const handleGoBackScene = useCallback(() => {
+    if (!session || !liveGraphProject) return;
+    const parentId = getParentSceneId(liveGraphProject, session.currentNodeId);
+    if (!parentId) return;
+    navigateToGraphScene(parentId, {
+      pushForward: session.currentNodeId,
+      popHistory: true,
+    });
+  }, [session, liveGraphProject, getParentSceneId, navigateToGraphScene]);
+
+  /**
+   * Step FORWARD (redo) along the branch we stepped back from, or into a chosen/latest child branch!
+   */
+  const handleGoForwardScene = useCallback((explicitTargetId?: string) => {
+    if (!session || !liveGraphProject) return;
+    if (explicitTargetId) {
+      const nextStack = forwardStack[0] === explicitTargetId ? forwardStack.slice(1) : [];
+      navigateToGraphScene(explicitTargetId, {
+        nextForwardStack: nextStack,
+        pushHistory: session.currentNodeId,
+      });
+      return;
+    }
+    if (forwardStack.length > 0) {
+      const [nextId, ...rest] = forwardStack;
+      if (liveGraphProject.nodes.some((n) => n.id === nextId)) {
+        navigateToGraphScene(nextId, {
+          nextForwardStack: rest,
+          pushHistory: session.currentNodeId,
+        });
+        return;
+      }
+    }
+    const children = getChildScenes(liveGraphProject, session.currentNodeId);
+    if (children.length > 0) {
+      // Pick the most recent (last created) child branch by default
+      const target = children[children.length - 1];
+      navigateToGraphScene(target.nodeId, {
+        nextForwardStack: [],
+        pushHistory: session.currentNodeId,
+      });
+    }
+  }, [session, liveGraphProject, forwardStack, getChildScenes, navigateToGraphScene]);
+
+  /**
+   * Jump straight back to the latest scene at the tip of the longest branch in 1 tap.
+   */
+  const handleJumpToLatestScene = useCallback(() => {
+    if (!session || !liveGraphProject) return;
+    const latest = findLongestBranchLatestScene(
+      liveGraphProject.nodes,
+      liveGraphProject.edges,
+      liveGraphProject.settings?.startNodeId
+    );
+    if (latest && latest.id !== session.currentNodeId) {
+      navigateToGraphScene(latest.id, {
+        nextForwardStack: [],
+        pushHistory: session.currentNodeId,
+      });
+    }
+  }, [session, liveGraphProject, navigateToGraphScene]);
+
+  // Derived graph navigation flags for Play Mode toolbar
+  const parentSceneId = getParentSceneId(liveGraphProject, session?.currentNodeId);
+  const childScenes = getChildScenes(liveGraphProject, session?.currentNodeId);
+  const canGoBack = !!parentSceneId;
+  const canGoForward = forwardStack.length > 0 || childScenes.length > 0;
+  const latestBranchNode = liveGraphProject
+    ? findLongestBranchLatestScene(liveGraphProject.nodes, liveGraphProject.edges, liveGraphProject.settings?.startNodeId)
+    : null;
+  const isViewingEarlierScene = !!(latestBranchNode && session?.currentNodeId && latestBranchNode.id !== session.currentNodeId);
 
   // Track desktop vs portrait/mobile viewport so Layout A uses a single unified
   // touch-scrollable reading column on phones (no nested scroll traps!) and
@@ -3177,15 +3327,35 @@ export default function AdventureEngine() {
             <span>Scenes</span>
           </button>
 
-          {/* Undo Scene */}
-          {openWorldMode && session && session.history.length > 0 && !owGenerating && (
-            <button
-              onClick={handleGoBackScene}
-              className="p-2 rounded-lg bg-black/45 hover:bg-black/70 border border-white/10 text-white/80 hover:text-white transition-colors"
-              title="Go back to previous scene"
-            >
-              <Undo2 size={18} />
-            </button>
+          {/* Back / Forward (Undo / Redo) along current story branch — works even after restart! */}
+          {openWorldMode && session && !owGenerating && (canGoBack || canGoForward) && (
+            <div className="flex items-center gap-1 bg-black/45 border border-white/10 rounded-lg p-0.5">
+              <button
+                onClick={handleGoBackScene}
+                disabled={!canGoBack}
+                className="p-1.5 rounded-md text-white/85 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none transition-colors"
+                title="Previous scene (step back along branch)"
+              >
+                <Undo2 size={16} />
+              </button>
+              <button
+                onClick={() => handleGoForwardScene()}
+                disabled={!canGoForward}
+                className="p-1.5 rounded-md text-white/85 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none transition-colors"
+                title={forwardStack.length > 0 ? 'Next scene (redo forward)' : 'Next scene on branch'}
+              >
+                <Redo2 size={16} />
+              </button>
+              {childScenes.length > 1 && (
+                <button
+                  onClick={() => setBranchMenuOpen((o) => !o)}
+                  className="px-1.5 py-1 rounded-md text-[10px] font-semibold bg-amber-500/25 text-amber-200 hover:bg-amber-500/40 transition-colors"
+                  title="Switch between branches from this scene"
+                >
+                  {childScenes.length}↗
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -3258,6 +3428,35 @@ export default function AdventureEngine() {
         </div>
       </div>
 
+      {/* Branch Switcher Popover (when current scene has multiple outgoing branches) */}
+      {branchMenuOpen && childScenes.length > 1 && (
+        <div className="fixed top-14 left-2.5 z-50 w-72 max-w-[85vw] rounded-xl bg-gray-950/95 backdrop-blur-md border border-amber-400/35 shadow-2xl p-2 space-y-1">
+          <div className="flex items-center justify-between px-2 py-1 border-b border-white/10">
+            <span className="text-[11px] font-semibold text-amber-200 uppercase tracking-wider">
+              Branches From Here ({childScenes.length})
+            </span>
+            <button
+              onClick={() => setBranchMenuOpen(false)}
+              className="text-white/50 hover:text-white text-xs px-1"
+            >
+              ×
+            </button>
+          </div>
+          {childScenes.map((child, idx) => (
+            <button
+              key={child.nodeId}
+              onClick={() => handleGoForwardScene(child.nodeId)}
+              className="w-full text-left px-2.5 py-2 rounded-lg bg-white/5 hover:bg-amber-500/20 text-xs text-white/90 transition-colors flex items-center gap-2"
+            >
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 flex-shrink-0">
+                B{idx + 1}
+              </span>
+              <span className="truncate">{child.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* ===================================================================== */}
       {/* LAYOUT A: PORTRAIT-OPTIMIZED MOBILE & SPLIT-SCREEN DESKTOP            */}
       {/*   - Portrait Mobile (<lg): Tall Cinema Image Card + Cast Strip on top */}
@@ -3318,7 +3517,21 @@ export default function AdventureEngine() {
             </div>
 
             {!owGenerating && (
-              <div className="flex-shrink-0">
+              <div className="flex-shrink-0 space-y-1.5">
+                {isViewingEarlierScene && !isDreamRoomScene && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/35 text-xs text-amber-100">
+                    <span className="truncate">
+                      Viewing earlier scene — type/speak to create a new branch here
+                    </span>
+                    <button
+                      onClick={handleJumpToLatestScene}
+                      className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/30 hover:bg-amber-500/50 text-amber-100 font-semibold flex-shrink-0"
+                    >
+                      <FastForward size={12} />
+                      <span>Latest</span>
+                    </button>
+                  </div>
+                )}
                 <OpenWorldInput
                   onSubmit={(text, attachedImages) => {
                     owExistingChoiceRef.current = null;
@@ -3330,7 +3543,9 @@ export default function AdventureEngine() {
                   placeholder={
                     isDreamRoomScene
                       ? 'Describe your story or tap mic...'
-                      : 'What do you say or do?'
+                      : isViewingEarlierScene
+                        ? 'Type or speak to branch from this scene...'
+                        : 'What do you say or do?'
                   }
                 />
               </div>
@@ -3550,7 +3765,21 @@ export default function AdventureEngine() {
 
           {/* Pinned Bottom Open World Input + Mic ASR Bar */}
           {!owGenerating && (
-            <div className="flex-shrink-0 px-2.5 pt-1.5 pb-[max(0.6rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-gray-950 via-gray-950/95 to-transparent">
+            <div className="flex-shrink-0 px-2.5 pt-1.5 pb-[max(0.6rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-gray-950 via-gray-950/95 to-transparent space-y-1.5">
+              {isViewingEarlierScene && !isDreamRoomScene && (
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl bg-amber-500/15 border border-amber-400/35 text-[11px] text-amber-100">
+                  <span className="truncate">
+                    Earlier scene — send/speak to branch here
+                  </span>
+                  <button
+                    onClick={handleJumpToLatestScene}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/30 active:bg-amber-500/50 text-amber-100 font-semibold flex-shrink-0"
+                  >
+                    <FastForward size={11} />
+                    <span>Latest</span>
+                  </button>
+                </div>
+              )}
               <OpenWorldInput
                 onSubmit={(text, attachedImages) => {
                   owExistingChoiceRef.current = null;
@@ -3562,7 +3791,9 @@ export default function AdventureEngine() {
                 placeholder={
                   isDreamRoomScene
                     ? 'Describe your story or tap mic...'
-                    : 'What do you say or do?'
+                    : isViewingEarlierScene
+                      ? 'Type or speak to branch from here...'
+                      : 'What do you say or do?'
                 }
               />
             </div>
