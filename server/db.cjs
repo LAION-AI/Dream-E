@@ -98,6 +98,20 @@ const SCHEMA_SQL = `
     FOREIGN KEY (user_id) REFERENCES users(id)
   );
 
+  -- Automatic versioned snapshots per project so no scenes can ever be lost
+  -- across devices or accidental overwrites (keeps rolling history per project).
+  CREATE TABLE IF NOT EXISTS project_snapshots (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    node_count INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT 'auto',
+    data TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_snapshots_project_time ON project_snapshots(project_id, created_at DESC);
+
   -- Assets table: metadata for binary files stored on disk.
   -- The actual bytes live at server-data/assets/{projectId}/{assetId}.bin.
   CREATE TABLE IF NOT EXISTS assets (

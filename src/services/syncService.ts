@@ -73,7 +73,165 @@ const API_BASE = '/api/v2';
  *
  * @param project - The project to sync (may contain asset:{id} refs)
  */
-export async function syncProjectToServer(project: Project): Promise<void> {
+// =============================================================================
+// SYNC MERGE & CONFLICT NOTIFICATION BUS
+// =============================================================================
+
+export interface SyncMergeNotice {
+  projectId: string;
+  conflictWarning: string;
+  mergedData: Project;
+  serverOnlyCount: number;
+  incomingOnlyCount: number;
+  snapshotId?: string | null;
+}
+
+type SyncMergeListener = (notice: SyncMergeNotice) => void;
+const syncMergeListeners = new Set<SyncMergeListener>();
+
+export function onSyncMergeNotice(listener: SyncMergeListener): () => void {
+  syncMergeListeners.add(listener);
+  return () => { syncMergeListeners.delete(listener); };
+}
+
+export function emitSyncMergeNotice(notice: SyncMergeNotice): void {
+  for (const fn of syncMergeListeners) {
+    try { fn(notice); } catch {}
+  }
+}
+
+export interface ProjectSnapshotSummary {
+  id: string;
+  nodeCount: number;
+  reason: string;
+  createdAt: number;
+}
+
+/**
+ * List rolling server auto-save snapshots for a project.
+ */
+export async function listProjectSnapshots(projectId: string): Promise<ProjectSnapshotSummary[]> {
+  const { isAuthenticated } = useAuthStore.getState();
+  if (!isAuthenticated || !projectId) return [];
+  try {
+    const res = await authFetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/snapshots`);
+    if (!res.ok) return [];
+    const body = await res.json();
+    return Array.isArray(body.snapshots) ? body.snapshots : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Restore a saved server snapshot (the server snapshots the current version first,
+ * so even restoring is 100% reversible!).
+ */
+export async function restoreProjectSnapshot(projectId: string, snapshotId: string): Promise<Project | null> {
+  const { isAuthenticated } = useAuthStore.getState();
+  if (!isAuthenticated || !projectId || !snapshotId) return null;
+  const res = await authFetch(
+    `${API_BASE}/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(snapshotId)}/restore`,
+    { method: 'POST' }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    throw new Error(err.error || 'Failed to restore snapshot');
+  }
+  const body = await res.json();
+  return body.data || null;
+}
+
+/**
+ * Client-side non-destructive union merge when BOTH local IndexedDB and the server
+ * have scenes the other doesn't (e.g. offline play on two devices).
+ */
+export function mergeLocalAndServerProjects(localProj: Project, serverProj: Project): {
+  merged: Project;
+  localOnlyCount: number;
+  serverOnlyCount: number;
+} {
+  const localNodes = localProj.nodes || [];
+  const serverNodes = serverProj.nodes || [];
+  const localIds = new Set(localNodes.map((n) => n.id));
+  const serverIds = new Set(serverNodes.map((n) => n.id));
+
+  const localOnly = localNodes.filter((n) => !serverIds.has(n.id));
+  const serverOnly = serverNodes.filter((n) => !localIds.has(n.id));
+
+  const assetFields = ['backgroundImage', 'backgroundMusic', 'voiceoverAudio', 'image'];
+  const nodeMap = new Map<string, any>();
+  for (const sn of serverNodes) nodeMap.set(sn.id, structuredClone(sn));
+  for (const ln of localNodes) {
+    const sn = nodeMap.get(ln.id);
+    if (!sn) {
+      const clone = structuredClone(ln);
+      // Avoid overlapping coordinates if a parallel branch diverged from the same parent
+      if (clone.position && serverOnly.some((s) => s.position && Math.abs(s.position.x - clone.position.x) < 120 && Math.abs(s.position.y - clone.position.y) < 140)) {
+        clone.position = { x: clone.position.x, y: clone.position.y + 240 };
+      }
+      nodeMap.set(ln.id, clone);
+    } else {
+      const sData = sn.data || {};
+      const lData = (ln.data || {}) as any;
+      const mergedData = { ...sData, ...lData };
+      if (typeof sData.storyText === 'string' && typeof lData.storyText === 'string' && sData.storyText.length > lData.storyText.length) {
+        mergedData.storyText = sData.storyText;
+      }
+      for (const f of assetFields) {
+        if ((!mergedData[f] || mergedData[f] === '') && sData[f]) mergedData[f] = sData[f];
+      }
+      if (Array.isArray(sData.choices) || Array.isArray(lData.choices)) {
+        const cMap = new Map<string, any>();
+        for (const c of (sData.choices || [])) if (c?.id) cMap.set(c.id, c);
+        for (const c of (lData.choices || [])) if (c?.id) cMap.set(c.id, c);
+        mergedData.choices = Array.from(cMap.values());
+      }
+      nodeMap.set(ln.id, { ...sn, ...ln, data: mergedData });
+    }
+  }
+
+  const edgeMap = new Map<string, any>();
+  for (const e of (serverProj.edges || [])) edgeMap.set(`${e.source}__${e.target}`, structuredClone(e));
+  for (const e of (localProj.edges || [])) {
+    const k = `${e.source}__${e.target}`;
+    if (!edgeMap.has(k)) edgeMap.set(k, structuredClone(e));
+  }
+
+  const entMap = new Map<string, any>();
+  for (const e of (serverProj.entities || [])) entMap.set(e.id, structuredClone(e));
+  for (const le of (localProj.entities || [])) {
+    const se = entMap.get(le.id);
+    if (!se) entMap.set(le.id, structuredClone(le));
+    else {
+      const mergedEnt = { ...se, ...le, profile: { ...(se.profile || {}), ...(le.profile || {}) } };
+      for (const f of ['referenceImage', 'styleSheetImage', 'referenceVoice', 'defaultMusic']) {
+        if ((!mergedEnt[f] || mergedEnt[f] === '') && se[f]) mergedEnt[f] = se[f];
+      }
+      entMap.set(le.id, mergedEnt);
+    }
+  }
+
+  const merged: Project = {
+    ...serverProj,
+    info: {
+      ...serverProj.info,
+      ...localProj.info,
+      title:
+        serverProj.info?.title && !serverProj.info.title.startsWith('Dream Room')
+          ? serverProj.info.title
+          : (localProj.info?.title || serverProj.info?.title || 'Untitled'),
+      updatedAt: Math.max(serverProj.info?.updatedAt || 0, localProj.info?.updatedAt || 0, Date.now()),
+    },
+    nodes: Array.from(nodeMap.values()),
+    edges: Array.from(edgeMap.values()),
+    entities: Array.from(entMap.values()),
+  };
+
+  return { merged, localOnlyCount: localOnly.length, serverOnlyCount: serverOnly.length };
+}
+
+export async function syncProjectToServer(project: Project, opts?: { allowNodeDeletion?: boolean }): Promise<void> {
   const { isAuthenticated } = useAuthStore.getState();
   if (!isAuthenticated) return;
 
@@ -81,7 +239,7 @@ export async function syncProjectToServer(project: Project): Promise<void> {
     const res = await authFetch(`${API_BASE}/projects/${project.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: project }),
+      body: JSON.stringify({ data: project, allowNodeDeletion: !!opts?.allowNodeDeletion }),
     });
 
     if (!res.ok) {
@@ -90,22 +248,39 @@ export async function syncProjectToServer(project: Project): Promise<void> {
         `[Sync] Failed to sync project to server (HTTP ${res.status}):`,
         project.id, errText
       );
-      // Don't try to sync assets if the project itself failed to sync
       return;
     }
 
-    console.log(`[Sync] Project synced to server: ${project.id}`);
+    const body = await res.json().catch(() => ({}));
+    console.log(`[Sync] Project synced to server: ${project.id}${body.merged ? ' (NON-DESTRUCTIVE MERGE!)' : ''}`);
+
+    // If the server detected & merged newer/diverged scenes from another device,
+    // immediately update local IndexedDB and notify the active UI so nothing is lost!
+    if (body.merged && body.mergedData) {
+      try {
+        await db.projects.put({
+          id: project.id,
+          data: body.mergedData,
+          updatedAt: body.updatedAt || Date.now(),
+        });
+      } catch (cacheErr) {
+        console.warn('[Sync] Failed to update IndexedDB with merged project:', cacheErr);
+      }
+      emitSyncMergeNotice({
+        projectId: project.id,
+        conflictWarning: body.conflictWarning || 'Synced & merged scenes from another device — both timelines preserved!',
+        mergedData: body.mergedData,
+        serverOnlyCount: body.serverOnlyCount || 0,
+        incomingOnlyCount: body.incomingOnlyCount || 0,
+        snapshotId: body.snapshotId,
+      });
+    }
 
     // After syncing project JSON, sync asset binaries in the background.
-    // This is fire-and-forget — asset sync failure never blocks the save path.
-    // Assets are uploaded in small batches to avoid overwhelming the server
-    // and to keep memory usage low (each base64 conversion is ~2x the blob size).
     syncAssetsToServer(project.id).catch((err) => {
       console.warn('[Sync] Background asset sync failed (non-blocking):', err);
     });
   } catch (err) {
-    // Network error, server unreachable, etc.
-    // This is expected during local-only development or when offline.
     console.warn('[Sync] Failed to sync project to server:', err);
   }
 }

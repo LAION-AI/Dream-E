@@ -58,6 +58,7 @@ import ReferenceApprovalOverlay, { type ReferenceProposalItem } from '@component
 import { AISettingsModal } from '@components/settings/AISettingsModal';
 import { Modal } from '@components/common';
 import { generateOpenWorldScene, generateQuickReply, searchAndAssignMusic, type OpenWorldStatus, type OpenWorldResult } from '@/services/openWorldService';
+import { onSyncMergeNotice, loadProjectFromServer, mergeLocalAndServerProjects } from '@/services/syncService';
 import { findLongestBranchLatestScene } from '@/utils/graphDepth';
 import { saveLastRoute } from '@services/nativeBridge';
 import { generateId } from '@/utils/idGenerator';
@@ -129,6 +130,8 @@ export default function AdventureEngine() {
   // and branch from any earlier scene without ever leaving Play Mode!
   const [forwardStack, setForwardStack] = useState<string[]>([]);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
+  // Cross-device sync / conflict preservation notice banner
+  const [syncNotice, setSyncNotice] = useState<{ message: string; hasNewerScenes: boolean } | null>(null);
 
   // Open World state
   const [owStatuses, setOwStatuses] = useState<OpenWorldStatus[]>([]);
@@ -632,21 +635,108 @@ export default function AdventureEngine() {
   }, []);
   persistCheckpointRef.current = persistCheckpoint;
 
-  // Flush save immediately when Android backgrounds or closes the app!
+  // Flush save ONLY when dirty on background/close, AND auto-pull newer scenes
+  // from other devices whenever the user returns to this browser tab or mobile app!
+  const lastFocusSyncRef = useRef<number>(0);
+
   useEffect(() => {
-    const flushNow = () => {
-      if (document.visibilityState === 'hidden' || !document.hasFocus()) {
-        persistCheckpoint('app-background');
+    const syncLatestFromServer = async () => {
+      if (!projectId) return;
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 4000) return;
+      lastFocusSyncRef.current = now;
+
+      try {
+        const serverProj = await loadProjectFromServer(projectId);
+        if (!serverProj) return;
+        const ps = useProjectStore.getState();
+        const localProj = ps.currentProject;
+        if (!localProj || localProj.id !== projectId) return;
+
+        const localIds = new Set((localProj.nodes || []).map((n) => n.id));
+        const serverOnly = (serverProj.nodes || []).filter((n) => !localIds.has(n.id));
+        const serverNewerText = (serverProj.nodes || []).some((sn: any) => {
+          const ln: any = localProj.nodes.find((x) => x.id === sn.id);
+          return ln && typeof sn.data?.storyText === 'string' && typeof ln.data?.storyText === 'string' && sn.data.storyText.length > ln.data.storyText.length + 5;
+        });
+
+        if (serverOnly.length > 0 || serverNewerText) {
+          console.log(`[AdventureEngine] Detected ${serverOnly.length} newer scene(s) from another device on tab focus — merging live!`);
+          const { merged, localOnlyCount } = mergeLocalAndServerProjects(localProj, serverProj);
+          const unsup = suppressHistoryRecording();
+          useProjectStore.setState((state: any) => {
+            state.currentProject = merged;
+            state.isDirty = false;
+          });
+          usePlayerStore.setState({ project: merged });
+          unsup();
+          // Refresh current scene display if its text grew (e.g. Quick Mode reply on another device)
+          const curId = usePlayerStore.getState().session?.currentNodeId;
+          if (curId && serverNewerText) {
+            const updatedNode = merged.nodes.find((n) => n.id === curId);
+            if (updatedNode && updatedNode.type === 'scene') {
+              const liveCur = usePlayerStore.getState().currentScene;
+              if (liveCur && liveCur.nodeId === curId) {
+                setCurrentScene({ ...liveCur, storyText: (updatedNode.data as any).storyText });
+              }
+            }
+          }
+          setSyncNotice({
+            message: localOnlyCount > 0
+              ? `Synced & merged ${serverOnly.length} scene(s) from another device alongside ${localOnlyCount} local scene(s) — both branches preserved!`
+              : `Synced ${serverOnly.length || 'updated'} newer scene(s) from another device!`,
+            hasNewerScenes: serverOnly.length > 0,
+          });
+        }
+      } catch (err) {
+        console.warn('[AdventureEngine] Focus sync check failed (offline?):', err);
       }
     };
-    const onPageHide = () => persistCheckpoint('pagehide');
-    document.addEventListener('visibilitychange', flushNow);
+
+    const unsubMerge = onSyncMergeNotice((notice) => {
+      if (notice.projectId !== projectId) return;
+      const unsup = suppressHistoryRecording();
+      useProjectStore.setState((state: any) => {
+        state.currentProject = notice.mergedData;
+        state.isDirty = false;
+      });
+      usePlayerStore.setState({ project: notice.mergedData });
+      unsup();
+      setSyncNotice({
+        message: notice.conflictWarning,
+        hasNewerScenes: notice.serverOnlyCount > 0,
+      });
+    });
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (useProjectStore.getState().isDirty) {
+          persistCheckpoint('app-background');
+        }
+      } else if (document.visibilityState === 'visible') {
+        syncLatestFromServer();
+      }
+    };
+    const onFocus = () => { syncLatestFromServer(); };
+    const onPageHide = () => {
+      if (useProjectStore.getState().isDirty) {
+        persistCheckpoint('pagehide');
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
     window.addEventListener('pagehide', onPageHide);
+    // Also check once shortly after mount in case we entered from a stale in-memory tab
+    const initSyncTimer = setTimeout(syncLatestFromServer, 700);
     return () => {
-      document.removeEventListener('visibilitychange', flushNow);
+      clearTimeout(initSyncTimer);
+      unsubMerge();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [persistCheckpoint]);
+  }, [persistCheckpoint, projectId, setCurrentScene]);
 
   /**
    * Cleanup all audio on component unmount
@@ -3427,6 +3517,34 @@ export default function AdventureEngine() {
           </button>
         </div>
       </div>
+
+      {/* Cross-Device Sync & Conflict Protection Banner */}
+      {syncNotice && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 w-[min(94vw,34rem)] px-3 py-2 rounded-xl bg-amber-950/95 backdrop-blur-md border border-amber-400/50 shadow-2xl flex items-center justify-between gap-2 text-xs text-amber-100">
+          <span className="leading-snug">{syncNotice.message}</span>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            {syncNotice.hasNewerScenes && (
+              <button
+                onClick={() => {
+                  handleJumpToLatestScene();
+                  setSyncNotice(null);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-black font-semibold text-[11px] flex items-center gap-1"
+              >
+                <FastForward size={12} />
+                <span>Latest</span>
+              </button>
+            )}
+            <button
+              onClick={() => setSyncNotice(null)}
+              className="p-1 text-amber-200/70 hover:text-white"
+              aria-label="Dismiss sync notice"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Branch Switcher Popover (when current scene has multiple outgoing branches) */}
       {branchMenuOpen && childScenes.length > 1 && (

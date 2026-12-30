@@ -46,6 +46,12 @@ import {
   type ImageGenProvider,
 } from '@/stores/useImageGenStore';
 import { usePlayerStore } from '@/stores/usePlayerStore';
+import { useProjectStore } from '@stores/useProjectStore';
+import {
+  listProjectSnapshots,
+  restoreProjectSnapshot,
+  type ProjectSnapshotSummary,
+} from '@/services/syncService';
 import { GEMINI_VOICE_CATALOG, DEFAULT_NARRATOR_VOICE } from '@/utils/geminiVoices';
 import { previewGeminiVoice } from '@/services/ttsService';
 
@@ -112,6 +118,9 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
   const [serverAddrInput, setServerAddrInput] = useState(() => getServerUrl());
   const [nativeVaultInfo, setNativeVaultInfo] = useState<{ count: number; totalBytes: number } | null>(null);
+  const [snapshots, setSnapshots] = useState<ProjectSnapshotSummary[]>([]);
+  const [restoringSnapId, setRestoringSnapId] = useState<string | null>(null);
+  const activeProject = useProjectStore((s) => s.currentProject);
   const nativeMode = isNativeApp();
   const playerPrefs = usePlayerStore((s) => s.preferences);
   const updatePlayerPrefs = usePlayerStore((s) => s.updatePreferences);
@@ -138,10 +147,12 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
       setError(null);
       setSaveMsg(null);
       try {
-        const [configRes, meRes] = await Promise.all([
+        const [configRes, meRes, snapList] = await Promise.all([
           authFetch('/api/v2/ai/config'),
           authFetch('/api/v2/auth/me'),
+          activeProject?.id ? listProjectSnapshots(activeProject.id) : Promise.resolve([]),
         ]);
+        if (!cancelled) setSnapshots(snapList);
         if (!cancelled && configRes.ok) {
           const data: ServerConfig = await configRes.json();
           setConfig(data);
@@ -458,6 +469,66 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
             />
           </div>
         </section>
+
+        {/* Automatic Versioned Backups & Conflict Recovery (for the current story) */}
+        {activeProject && snapshots.length > 0 && (
+          <section className="p-3.5 rounded-xl bg-amber-950/25 border border-amber-500/35 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Auto-Save Backups &amp; Recovery</h3>
+                <p className="text-[11px] text-gray-400">
+                  Automatic snapshots for &ldquo;{activeProject.info?.title || 'Current Story'}&rdquo; — restoring saves a backup first
+                </p>
+              </div>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/20 text-amber-200 border border-amber-400/30">
+                {snapshots.length} saved
+              </span>
+            </div>
+            <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+              {snapshots.slice(0, 12).map((snap) => (
+                <div
+                  key={snap.id}
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/35 border border-white/10 text-xs"
+                >
+                  <div className="min-w-0">
+                    <span className="text-white/90 font-medium">{snap.nodeCount} scenes</span>
+                    <span className="text-white/45 mx-1.5">·</span>
+                    <span className="text-amber-200/80 text-[11px]">{snap.reason}</span>
+                    <div className="text-[10px] text-white/45">
+                      {new Date(snap.createdAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!!restoringSnapId}
+                    onClick={async () => {
+                      setRestoringSnapId(snap.id);
+                      setError(null);
+                      try {
+                        const restored = await restoreProjectSnapshot(activeProject.id, snap.id);
+                        if (restored) {
+                          useProjectStore.setState((state: any) => {
+                            state.currentProject = restored;
+                            state.isDirty = false;
+                          });
+                          setSaveMsg(`Restored backup (${snap.nodeCount} scenes). Reloading scene...`);
+                          setTimeout(() => window.location.reload(), 650);
+                        }
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Restore failed');
+                      } finally {
+                        setRestoringSnapId(null);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-amber-500/25 hover:bg-amber-500/45 text-amber-100 text-[11px] font-semibold flex-shrink-0 disabled:opacity-50"
+                  >
+                    {restoringSnapId === snap.id ? 'Restoring...' : 'Restore'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* Mobile App Server & Private Offline Vault Info — Always Instant (even offline!) */}
         {nativeMode && (

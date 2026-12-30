@@ -41,6 +41,8 @@ import {
   syncProjectToServer,
   deleteProjectFromServer,
   loadProjectFromServer,
+  mergeLocalAndServerProjects,
+  emitSyncMergeNotice,
 } from '@/services/syncService';
 import {
   isNativeApp,
@@ -1004,22 +1006,66 @@ export async function getProject(id: string): Promise<Project | null> {
 
     const serverUpdatedAt = serverProject?.info?.updatedAt || 0;
     const localUpdatedAt = Math.max(record?.updatedAt || 0, record?.data?.info?.updatedAt || 0);
-    const shouldUseServer = !!serverProject && (!record || serverUpdatedAt > localUpdatedAt + 1500);
 
-    if (shouldUseServer && serverProject) {
-      logDB(record ? 'Server project is newer than local cache — refreshing' : 'Project not found locally, using server', id);
+    // Non-destructive cross-device divergence detection:
+    // If BOTH local IndexedDB and the server contain scenes the other doesn't,
+    // UNION-MERGE both so NEITHER device's progress is ever lost!
+    if (record && serverProject) {
+      const localIds = new Set((record.data.nodes || []).map((n: any) => n.id));
+      const serverIds = new Set((serverProject.nodes || []).map((n: any) => n.id));
+      const localOnlyCount = (record.data.nodes || []).filter((n: any) => !serverIds.has(n.id)).length;
+      const serverOnlyCount = (serverProject.nodes || []).filter((n: any) => !localIds.has(n.id)).length;
 
-      sanitizeProjectChoices(serverProject);
+      if (localOnlyCount > 0 && serverOnlyCount > 0) {
+        logDB(`Diverged timelines detected on load (localOnly=${localOnlyCount}, serverOnly=${serverOnlyCount}) — merging non-destructively!`, id);
+        const { merged } = mergeLocalAndServerProjects(record.data, serverProject);
+        sanitizeProjectChoices(merged);
+        try {
+          const cacheCopy = structuredClone(merged);
+          await extractAndSaveAssets(cacheCopy, merged.id);
+          await db.projects.put({ id: merged.id, data: cacheCopy, updatedAt: Date.now() });
+          syncProjectToServer(cacheCopy).catch(() => {});
+        } catch (err) {
+          console.warn('[ProjectsDB] Failed to persist merged project:', err);
+        }
+        await resolveAssetReferences(merged);
+        emitSyncMergeNotice({
+          projectId: id,
+          conflictWarning: `Merged ${localOnlyCount} local scene(s) + ${serverOnlyCount} scene(s) from another device — both timelines preserved in parallel!`,
+          mergedData: merged,
+          serverOnlyCount,
+          incomingOnlyCount: localOnlyCount,
+        });
+        return merged;
+      }
 
-      // Clear stale cached assets for this project when server is strictly newer so restored portraits/scenes reload cleanly!
-      if (record) {
+      // If server has scenes we don't have locally (even if clocks skewed!), ALWAYS pull server!
+      if (serverOnlyCount > 0 || serverUpdatedAt > localUpdatedAt + 1500) {
+        logDB(`Server has newer state (serverOnly=${serverOnlyCount}) — refreshing local cache`, id);
+        sanitizeProjectChoices(serverProject);
         clearResolvedAssetCache(id);
         try {
-          await db.assets.where('projectId').equals(id).delete();
-        } catch (clearErr) {
-          console.warn('[ProjectsDB] Failed to clear stale local asset cache:', clearErr);
+          const cacheCopy = structuredClone(serverProject);
+          await extractAndSaveAssets(cacheCopy, serverProject.id);
+          await db.projects.put({
+            id: serverProject.id,
+            data: cacheCopy,
+            updatedAt: Math.max(serverUpdatedAt, Date.now()),
+          });
+        } catch (cacheErr) {
+          console.warn('[ProjectsDB] Failed to cache server project in IndexedDB:', cacheErr);
         }
+        await resolveAssetReferences(serverProject);
+        return serverProject;
       }
+    }
+
+    const shouldUseServer = !!serverProject && !record;
+
+    if (shouldUseServer && serverProject) {
+      logDB('Project not found locally, using server', id);
+
+      sanitizeProjectChoices(serverProject);
 
       // Cache in IndexedDB for next time (extract inline base64 assets to separate records)
       try {

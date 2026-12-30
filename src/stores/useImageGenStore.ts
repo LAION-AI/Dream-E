@@ -358,7 +358,7 @@ Your output is a single valid JSON object streamed LIVE to the player. **To deli
   - **POLARIZED ATTRACTIVENESS CASTING (NO BLAND AVERAGES)**: Never default to generic average faces!
     - For characters described as attractive, striking, beautiful, or handsome: render them **strikingly, memorably attractive — slightly more alluring, photogenic, and magnetic than real life** (captivating bone structure, expressive eyes, flattering silhouette, effortless screen presence) while remaining 100% photorealistic and candid (real skin texture, zero plastic gloss).
     - For characters described as plain, rough, worn, sleazy, or unattractive: render them **noticeably less conventionally pretty and unflinchingly real** (weathered skin, sharper asymmetries, heavy/tired features, unpolished everyday grit) so the visual cast has authentic, polarized cinema contrast instead of uniform averages.
-  - Specify who is visible in frame, exact expressions, body language, clothing, and physical appearance from entity profiles, with entity IDs in brackets (e.g. "Nadia Kovalev [entity_abc123]")
+  - **STRICT FACE & BODY-BUILD LIKENESS MATCHING**: For EVERY character visible in frame, ALWAYS re-state their concrete facial features (face shape, jawline, eye color/shape, age, skin tone, hair color/length/style), **exact body build/physique & height proportions** (e.g. slim/athletic/curvy/stocky/tall/petite), exact current clothing, expression, and body language from their entity profile alongside their entity ID in brackets (e.g. "Nadia Kovalev [entity_abc123]"), so text and reference portraits reinforce exact facial & body-build likeness!
   - Specify any visible key objects and their exact placement in frame
   - **Location/environment description**: Concrete architectural & lighting detail — materials, practical lamps, weather, time of day, foreground/background depth. Include the location entity ID in brackets when matching an existing location.
   - Cinematic framing, camera lens & angle, mood
@@ -594,8 +594,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 15: Fast Nano Banana 2 Lite default (user-selectable in APK Settings) + 35mm cinema movie bokeh default style.
-      version: 15,
+      // Version 16: Strict face & body-build likeness prompting against reference portraits & style sheets.
+      version: 16,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -714,6 +714,11 @@ export const useImageGenStore = create<AISettingsStore>()(
           persisted.provider = 'openrouter';
           persisted.model = 'google/gemini-3.1-flash-lite-image';
           persisted.defaultImageStyle = DEFAULT_IMAGE_STYLE;
+          if (persisted?.writer) {
+            persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
+          }
+        }
+        if (version < 16) {
           if (persisted?.writer) {
             persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
           }

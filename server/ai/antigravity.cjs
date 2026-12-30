@@ -431,7 +431,7 @@ async function agyGenerateImage({
     }
 
     const refInstruction = stagedRefs.length > 0
-      ? 'Reference image files on disk (MUST pass all of these to image-generator and preserve exact character faces, body builds, outfits, object designs, and location continuity):\n'
+      ? 'STRICT CHARACTER LIKENESS & BODY-BUILD LOCK — Reference image files on disk (MUST pass all of these to image-generator and strictly lock each character\'s EXACT facial bone structure, eyes, nose, mouth, skin tone, age, hair, body build/physique, height proportions, outfits, object designs, and location continuity — NEVER drift to generic faces or alter body builds):\n'
         + stagedRefs.map((r) => `- ${r.label}: ${r.filePath}`).join('\n')
       : '';
 

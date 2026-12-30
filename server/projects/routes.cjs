@@ -386,13 +386,205 @@ router.get('/:id', async (req, res) => {
   }
 });
 
+const MAX_SNAPSHOTS_PER_PROJECT = 30;
+const AUTO_SNAPSHOT_MIN_INTERVAL_MS = 60_000;
+
+/**
+ * Save a versioned snapshot of a project into project_snapshots and prune oldest
+ * entries beyond MAX_SNAPSHOTS_PER_PROJECT.
+ */
+function saveProjectSnapshot(db, projectId, userId, dataStr, reason = 'auto', force = false) {
+  try {
+    const now = Date.now();
+    if (!force) {
+      const lastRes = db.exec(
+        'SELECT created_at, node_count FROM project_snapshots WHERE project_id = ? ORDER BY created_at DESC LIMIT 1',
+        [projectId]
+      );
+      if (lastRes.length > 0 && lastRes[0].values.length > 0) {
+        const [lastAt, lastCount] = lastRes[0].values[0];
+        let curCount = 0;
+        try { curCount = (JSON.parse(dataStr)?.nodes || []).length; } catch {}
+        if (now - lastAt < AUTO_SNAPSHOT_MIN_INTERVAL_MS && curCount === lastCount) {
+          return null;
+        }
+      }
+    }
+
+    let nodeCount = 0;
+    try { nodeCount = (JSON.parse(dataStr)?.nodes || []).length; } catch {}
+    const snapId = `snap_${uuidv4()}`;
+    db.run(
+      'INSERT INTO project_snapshots (id, project_id, user_id, node_count, reason, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [snapId, projectId, userId, nodeCount, reason, dataStr, now]
+    );
+
+    // Prune older snapshots beyond rolling cap
+    const oldRes = db.exec(
+      'SELECT id FROM project_snapshots WHERE project_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?',
+      [projectId, MAX_SNAPSHOTS_PER_PROJECT]
+    );
+    if (oldRes.length > 0 && oldRes[0].values.length > 0) {
+      for (const [oldId] of oldRes[0].values) {
+        db.run('DELETE FROM project_snapshots WHERE id = ?', [oldId]);
+      }
+    }
+    return snapId;
+  } catch (err) {
+    console.warn('[PROJECTS] Snapshot save failed (non-fatal):', err.message);
+    return null;
+  }
+}
+
+/**
+ * Non-destructive union merge of two diverged versions of the same project
+ * (e.g., stale desktop browser tab vs mobile APK that played ahead, OR two
+ * devices that branched off offline!).
+ *
+ * GUARANTEES:
+ * - ZERO scene nodes are dropped from either device.
+ * - Parallel branches from the same parent scene BOTH survive side-by-side
+ *   with clean vertical offset so they never overlap in the Scene Graph.
+ * - Shared scenes keep the richer storyText (e.g. appended Quick Mode replies)
+ *   and preserve non-empty backgroundImage / voiceoverAudio / backgroundMusic.
+ * - Entities union cleanly by ID, preserving profiles, stateHistory & portraits.
+ */
+function mergeDivergedProjects(existingObj, incomingObj) {
+  const existingNodes = Array.isArray(existingObj?.nodes) ? existingObj.nodes : [];
+  const incomingNodes = Array.isArray(incomingObj?.nodes) ? incomingObj.nodes : [];
+
+  const existingById = new Map(existingNodes.map((n) => [n.id, n]));
+  const incomingById = new Map(incomingNodes.map((n) => [n.id, n]));
+
+  const serverOnlyNodes = existingNodes.filter((n) => !incomingById.has(n.id));
+  const incomingOnlyNodes = incomingNodes.filter((n) => !existingById.has(n.id));
+
+  // Merge node fields safely when a node exists in both versions
+  const assetFields = ['backgroundImage', 'backgroundMusic', 'voiceoverAudio', 'image'];
+  const mergedNodeMap = new Map();
+
+  for (const sNode of existingNodes) {
+    mergedNodeMap.set(sNode.id, sNode);
+  }
+  for (const iNode of incomingNodes) {
+    const sNode = mergedNodeMap.get(iNode.id);
+    if (!sNode) {
+      mergedNodeMap.set(iNode.id, iNode);
+      continue;
+    }
+    // Merge scene/node data keeping richer text & never wiping non-empty media refs
+    const sData = sNode.data || {};
+    const iData = iNode.data || {};
+    const mergedData = { ...sData, ...iData };
+    if (typeof sData.storyText === 'string' && typeof iData.storyText === 'string') {
+      if (sData.storyText.length > iData.storyText.length && sData.storyText.startsWith(iData.storyText.slice(0, 60))) {
+        mergedData.storyText = sData.storyText;
+      }
+    }
+    for (const f of assetFields) {
+      if ((!mergedData[f] || mergedData[f] === '') && sData[f]) {
+        mergedData[f] = sData[f];
+      }
+    }
+    // Union choices by ID so branch handles from both devices remain valid
+    if (Array.isArray(sData.choices) || Array.isArray(iData.choices)) {
+      const cMap = new Map();
+      for (const c of (sData.choices || [])) if (c?.id) cMap.set(c.id, c);
+      for (const c of (iData.choices || [])) if (c?.id) cMap.set(c.id, c);
+      mergedData.choices = Array.from(cMap.values());
+    }
+    mergedNodeMap.set(iNode.id, { ...sNode, ...iNode, data: mergedData });
+  }
+
+  // Offset newly added parallel branch nodes vertically if they share coordinates with server-only nodes
+  if (serverOnlyNodes.length > 0 && incomingOnlyNodes.length > 0) {
+    for (const iNode of incomingOnlyNodes) {
+      const node = mergedNodeMap.get(iNode.id);
+      if (!node?.position) continue;
+      const collides = serverOnlyNodes.some(
+        (s) => s.position && Math.abs((s.position.x || 0) - (node.position.x || 0)) < 120 && Math.abs((s.position.y || 0) - (node.position.y || 0)) < 140
+      );
+      if (collides) {
+        node.position = { x: node.position.x, y: (node.position.y || 0) + 240 };
+      }
+    }
+  }
+
+  // Union edges by (source, target)
+  const edgeKey = (e) => `${e.source}__${e.target}`;
+  const mergedEdgesMap = new Map();
+  for (const e of (existingObj?.edges || [])) mergedEdgesMap.set(edgeKey(e), e);
+  for (const e of (incomingObj?.edges || [])) {
+    if (!mergedEdgesMap.has(edgeKey(e))) mergedEdgesMap.set(edgeKey(e), e);
+  }
+
+  // Union entities by ID, merging profile + stateHistory + preserving media refs
+  const entityAssetFields = ['referenceImage', 'styleSheetImage', 'referenceVoice', 'defaultMusic'];
+  const mergedEntitiesMap = new Map();
+  for (const e of (existingObj?.entities || [])) mergedEntitiesMap.set(e.id, e);
+  for (const ie of (incomingObj?.entities || [])) {
+    const se = mergedEntitiesMap.get(ie.id);
+    if (!se) {
+      mergedEntitiesMap.set(ie.id, ie);
+      continue;
+    }
+    const mergedEnt = {
+      ...se,
+      ...ie,
+      profile: { ...(se.profile || {}), ...(ie.profile || {}) },
+    };
+    for (const f of entityAssetFields) {
+      if ((!mergedEnt[f] || mergedEnt[f] === '') && se[f]) {
+        mergedEnt[f] = se[f];
+      }
+    }
+    // Union stateHistory by sceneId+timestamp
+    if (Array.isArray(se.stateHistory) || Array.isArray(ie.stateHistory)) {
+      const hMap = new Map();
+      for (const h of (se.stateHistory || [])) hMap.set(`${h.sceneId}_${h.timestamp || ''}`, h);
+      for (const h of (ie.stateHistory || [])) hMap.set(`${h.sceneId}_${h.timestamp || ''}`, h);
+      mergedEnt.stateHistory = Array.from(hMap.values()).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    }
+    mergedEntitiesMap.set(ie.id, mergedEnt);
+  }
+
+  // Union globalVariables by name/id
+  const varsMap = new Map();
+  for (const v of (existingObj?.globalVariables || [])) varsMap.set(v.id || v.name, v);
+  for (const v of (incomingObj?.globalVariables || [])) varsMap.set(v.id || v.name, v);
+
+  const mergedObj = {
+    ...existingObj,
+    ...incomingObj,
+    info: {
+      ...(existingObj?.info || {}),
+      ...(incomingObj?.info || {}),
+      // Keep non-generic title if server already renamed it
+      title:
+        incomingObj?.info?.title && !incomingObj.info.title.startsWith('Dream Room')
+          ? incomingObj.info.title
+          : (existingObj?.info?.title || incomingObj?.info?.title || 'Untitled'),
+    },
+    nodes: Array.from(mergedNodeMap.values()),
+    edges: Array.from(mergedEdgesMap.values()),
+    entities: Array.from(mergedEntitiesMap.values()),
+    globalVariables: Array.from(varsMap.values()),
+  };
+
+  return {
+    mergedObj,
+    serverOnlyCount: serverOnlyNodes.length,
+    incomingOnlyCount: incomingOnlyNodes.length,
+  };
+}
+
 // ---------------------------------------------------------------------------
-// PUT /:id — Update a project
+// PUT /:id — Non-Destructive Update with Auto-Merge & Rolling Snapshots
 // ---------------------------------------------------------------------------
 
 router.put('/:id', async (req, res) => {
   try {
-    const { data } = req.body || {};
+    const { data, allowNodeDeletion = false } = req.body || {};
 
     if (!data) {
       return res.status(400).json({ error: 'Project data is required.' });
@@ -400,11 +592,7 @@ router.put('/:id', async (req, res) => {
 
     const db = await getDb();
 
-    // Clean blob URLs before storing — blob URLs are session-scoped browser
-    // objects that become dead pointers after page reload. Strip them on
-    // save to prevent accumulating stale references in the database.
     let dataObj;
-    let dataStr;
     if (typeof data === 'string') {
       try {
         dataObj = JSON.parse(data);
@@ -415,44 +603,171 @@ router.put('/:id', async (req, res) => {
       dataObj = data;
     }
     cleanBlobUrls(dataObj);
-    dataStr = JSON.stringify(dataObj);
 
     const now = Date.now();
+    let merged = false;
+    let conflictWarning = null;
+    let serverOnlyCount = 0;
+    let incomingOnlyCount = 0;
+    let snapshotId = null;
 
-    // UPSERT: Check if the project exists. If it does, verify ownership
-    // and update. If it doesn't, create it for this user.
-    // This is critical for syncProjectToServer() which uses PUT for both
-    // initial sync and subsequent saves.
     const existingResult = db.exec(
-      'SELECT user_id FROM projects WHERE id = ?',
+      'SELECT user_id, data, updated_at FROM projects WHERE id = ?',
       [req.params.id]
     );
 
     if (existingResult.length > 0 && existingResult[0].values.length > 0) {
-      // Project exists — verify ownership before updating
-      const ownerId = existingResult[0].values[0][0];
+      const [ownerId, existingDataStr] = existingResult[0].values[0];
       if (ownerId !== req.userId) {
         return res.status(403).json({ error: 'Not your project.' });
       }
+
+      let existingObj = null;
+      try { existingObj = JSON.parse(existingDataStr); } catch {}
+
+      if (existingObj && !allowNodeDeletion) {
+        const incomingIds = new Set((dataObj.nodes || []).map((n) => n.id));
+        const missingFromIncoming = (existingObj.nodes || []).filter((n) => !incomingIds.has(n.id));
+
+        if (missingFromIncoming.length > 0) {
+          // Stale tab / diverged device tried to overwrite newer server scenes!
+          // 1) Save an immediate safety snapshot BEFORE merging
+          snapshotId = saveProjectSnapshot(db, req.params.id, req.userId, existingDataStr, 'pre-merge-conflict', true);
+          // 2) Non-destructively merge BOTH versions so ZERO scenes are lost!
+          const m = mergeDivergedProjects(existingObj, dataObj);
+          dataObj = m.mergedObj;
+          serverOnlyCount = m.serverOnlyCount;
+          incomingOnlyCount = m.incomingOnlyCount;
+          merged = true;
+          conflictWarning = incomingOnlyCount > 0
+            ? `Conflict prevented: kept ${serverOnlyCount} scene(s) from another device AND ${incomingOnlyCount} new scene(s) from this device in parallel! A backup snapshot was saved.`
+            : `Overwrite prevented: restored ${serverOnlyCount} newer scene(s) from another device instead of overwriting them!`;
+          console.warn(`[PROJECTS] Non-destructive sync merge on ${req.params.id}: serverOnly=${serverOnlyCount}, incomingOnly=${incomingOnlyCount}, snapshot=${snapshotId}`);
+        } else {
+          // Normal forward progress — save throttled rolling auto-snapshot
+          const prevCount = (existingObj.nodes || []).length;
+          const nextCount = (dataObj.nodes || []).length;
+          saveProjectSnapshot(
+            db,
+            req.params.id,
+            req.userId,
+            existingDataStr,
+            nextCount > prevCount ? `before-scene-${nextCount}` : 'auto',
+            nextCount > prevCount
+          );
+        }
+      } else if (existingObj) {
+        // Explicit deletion in editor — still snapshot before deleting so user can undo!
+        saveProjectSnapshot(db, req.params.id, req.userId, existingDataStr, 'before-delete', true);
+      }
+
+      if (dataObj.info && typeof dataObj.info === 'object') {
+        dataObj.info.updatedAt = now;
+      }
+      repairAssetReferences(dataObj, req.params.id, db);
+      const dataStr = JSON.stringify(dataObj);
+
       db.run(
         'UPDATE projects SET data = ?, updated_at = ? WHERE id = ?',
         [dataStr, now, req.params.id]
       );
-      console.log(`[PROJECTS] Updated project ${req.params.id}`);
+      console.log(`[PROJECTS] Updated project ${req.params.id} (nodes=${(dataObj.nodes || []).length}${merged ? ', MERGED' : ''})`);
     } else {
-      // Project doesn't exist yet — create it for this user
+      if (dataObj.info && typeof dataObj.info === 'object') {
+        dataObj.info.updatedAt = now;
+      }
+      const dataStr = JSON.stringify(dataObj);
       db.run(
         'INSERT INTO projects (id, user_id, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
         [req.params.id, req.userId, dataStr, now, now]
       );
+      saveProjectSnapshot(db, req.params.id, req.userId, dataStr, 'initial', true);
       console.log(`[PROJECTS] Created project ${req.params.id} (via PUT upsert)`);
     }
 
     saveDb();
-    res.json({ success: true, updatedAt: now });
+    res.json({
+      success: true,
+      updatedAt: now,
+      merged,
+      serverOnlyCount,
+      incomingOnlyCount,
+      snapshotId,
+      conflictWarning,
+      ...(merged ? { mergedData: dataObj } : {}),
+    });
   } catch (err) {
     console.error('[PROJECTS] Update error:', err);
     res.status(500).json({ error: 'Internal server error while updating project.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GET /:id/snapshots — List automatic backup snapshots for recovery
+// ---------------------------------------------------------------------------
+
+router.get('/:id/snapshots', async (req, res) => {
+  try {
+    const db = await getDb();
+    const row = verifyProjectOwnership(db, req.params.id, req.userId, res);
+    if (!row) return;
+
+    const snaps = db.exec(
+      'SELECT id, node_count, reason, created_at FROM project_snapshots WHERE project_id = ? ORDER BY created_at DESC LIMIT 30',
+      [req.params.id]
+    );
+    const list = (snaps[0]?.values || []).map(([id, nodeCount, reason, createdAt]) => ({
+      id,
+      nodeCount,
+      reason,
+      createdAt,
+    }));
+    res.json({ snapshots: list });
+  } catch (err) {
+    console.error('[PROJECTS] List snapshots error:', err);
+    res.status(500).json({ error: 'Failed to list snapshots.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// POST /:id/snapshots/:snapshotId/restore — Restore a saved backup snapshot
+// ---------------------------------------------------------------------------
+
+router.post('/:id/snapshots/:snapshotId/restore', async (req, res) => {
+  try {
+    const db = await getDb();
+    const row = verifyProjectOwnership(db, req.params.id, req.userId, res);
+    if (!row) return;
+    const [, , currentDataStr] = row;
+
+    const snapRes = db.exec(
+      'SELECT data, node_count, created_at FROM project_snapshots WHERE id = ? AND project_id = ?',
+      [req.params.snapshotId, req.params.id]
+    );
+    if (!snapRes.length || !snapRes[0].values.length) {
+      return res.status(404).json({ error: 'Snapshot not found.' });
+    }
+    const [snapDataStr] = snapRes[0].values[0];
+
+    // Save current state as a pre-restore snapshot so restoring is ALWAYS reversible!
+    saveProjectSnapshot(db, req.params.id, req.userId, currentDataStr, 'pre-restore', true);
+
+    const restoredObj = JSON.parse(snapDataStr);
+    const now = Date.now();
+    if (restoredObj.info && typeof restoredObj.info === 'object') {
+      restoredObj.info.updatedAt = now;
+    }
+    repairAssetReferences(restoredObj, req.params.id, db);
+    const finalStr = JSON.stringify(restoredObj);
+
+    db.run('UPDATE projects SET data = ?, updated_at = ? WHERE id = ?', [finalStr, now, req.params.id]);
+    saveDb();
+
+    console.log(`[PROJECTS] Restored snapshot ${req.params.snapshotId} for project ${req.params.id} (nodes=${(restoredObj.nodes || []).length})`);
+    res.json({ success: true, updatedAt: now, data: restoredObj });
+  } catch (err) {
+    console.error('[PROJECTS] Restore snapshot error:', err);
+    res.status(500).json({ error: 'Failed to restore snapshot.' });
   }
 });
 

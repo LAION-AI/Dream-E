@@ -407,12 +407,13 @@ router.post('/generate-image', async (req, res) => {
       rawPrevSceneDataUrl = previousSceneImage;
     }
 
-    // Compact oversized reference images + previous scene image in PARALLEL (max 768px JPEG)
+    // Compact oversized reference images + previous scene image in PARALLEL
+    // Keep 896px JPEG q=3 for crisp facial features, eye shape & body-build likeness!
     const [compactedRefs, prevSceneDataUrl] = await Promise.all([
       Promise.all(
         normalizedRefs.map(async (ref) => ({
           label: ref.label,
-          dataUrl: await compactRefDataUrl(ref.dataUrl, 768),
+          dataUrl: await compactRefDataUrl(ref.dataUrl, 896),
         }))
       ),
       rawPrevSceneDataUrl ? compactRefDataUrl(rawPrevSceneDataUrl, 768) : Promise.resolve(null),
@@ -451,6 +452,12 @@ router.post('/generate-image', async (req, res) => {
       const orModel = model && model.includes('/') ? model : 'google/gemini-3.1-flash-lite-image';
       effectiveModel = orModel;
       const contentParts = [];
+      if (compactedRefs.length > 0) {
+        contentParts.push({
+          type: 'text',
+          text: '[STRICT CHARACTER LIKENESS & BODY-BUILD LOCK]: Study every labeled Character Portrait and Style Sheet image below carefully. Every person depicted MUST look unmistakably like the EXACT same real human from their reference photo(s): preserve their exact facial bone structure, jawline, cheekbones, eye shape & color, eyebrows, nose, lips, skin tone, age, hairstyle/hairline, height proportions, shoulder/waist/body build, and posture. NEVER drift toward generic/average faces or alter their body build!',
+        });
+      }
       for (const ref of compactedRefs) {
         contentParts.push({ type: 'text', text: `[${ref.label}]` });
         contentParts.push({ type: 'image_url', image_url: { url: ref.dataUrl } });
@@ -463,9 +470,9 @@ router.post('/generate-image', async (req, res) => {
         contentParts.push({ type: 'image_url', image_url: { url: prevSceneDataUrl } });
       }
       const modePrefix = mode === 'stylesheet'
-        ? 'Generate an ultra-photorealistic 4-view full-body studio casting turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background matching the reference portrait face, hair, body build, and outfit exactly: '
+        ? 'Generate an ultra-photorealistic 4-view full-body studio casting turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background matching the exact face, facial bone structure, hair, body build/physique, proportions, and outfit from the reference portrait: '
         : compactedRefs.length > 0
-          ? 'Generate a FRESH, NEW ultra-photorealistic 35mm theatrical cinema still (new camera angle & framing for this exact story moment!) while strictly matching the faces, hairstyles, builds, outfits, and location from the labeled reference image(s) above: '
+          ? 'Generate a FRESH, NEW ultra-photorealistic 35mm theatrical cinema still (fresh camera angle & pose!) while STRICTLY LOCKING each character\'s exact face, facial features, hair, body build/physique, and outfit to their labeled reference portrait & style sheet above: '
           : 'Generate an ultra-photorealistic 35mm theatrical cinema still: ';
       contentParts.push({ type: 'text', text: `${modePrefix}${prompt}` });
 
@@ -543,9 +550,9 @@ router.post('/generate-image', async (req, res) => {
       }
 
       const modePrefix = mode === 'stylesheet'
-        ? 'Generate a 4-view full-body video game character turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background, clearly showing face, hairstyle, body build, proportions, and full outfit, matching the reference portrait exactly: '
+        ? 'Generate a 4-view full-body studio casting turnaround reference sheet (front, three-quarter, side profile, back view) on a clean neutral studio gray background, clearly showing exact face, facial bone structure, hairstyle, body build, proportions, and full outfit, matching the reference portrait with strict likeness: '
         : compactedRefs.length > 0
-          ? `IMPORTANT: Closely match the physical features, face, body build, clothing, hair, and style of the reference image(s) above. Generate the new scene image: `
+          ? `STRICT CHARACTER LIKENESS & BODY-BUILD LOCK: Every character MUST closely match the EXACT face (bone structure, eyes, nose, mouth, skin tone, age), hairstyle, body build/physique, proportions, and clothing of the labeled reference image(s) above — do NOT drift to generic faces or different builds. Compose a fresh 35mm cinema still: `
           : 'Generate an image: ';
       contentParts.push({ text: `${modePrefix}${prompt}` });
 
