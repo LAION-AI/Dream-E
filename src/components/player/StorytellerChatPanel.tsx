@@ -25,6 +25,7 @@ export interface StorytellerMessage {
   content: string;
   timestamp: number;
   includedInSceneId?: string;
+  appliedActions?: string[];
 }
 
 interface StorytellerChatPanelProps {
@@ -488,7 +489,7 @@ export default function StorytellerChatPanel({
                 Talk directly to the Storyteller
               </p>
               <p className="text-white/45 text-xs leading-relaxed max-w-xs mx-auto">
-                Ask about characters, motives, lore, or brainstorm your next move — type or tap the mic to speak.
+                Ask about exact scenes, characters, motives, continuity — or ask me to directly edit a scene, profile, or detail. Type or tap the mic!
                 {ttsEnabled ? ' Replies are read aloud automatically.' : ''}
               </p>
             </div>
@@ -664,6 +665,20 @@ function MessageBubble({
             <div>{renderStorytellerMarkdown(message.content)}</div>
           )}
         </div>
+
+        {!isUser && message.appliedActions && message.appliedActions.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mt-1.5">
+            {message.appliedActions.map((act, idx) => (
+              <span
+                key={idx}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[11px] font-medium"
+              >
+                <span>✓</span>
+                <span>{act}</span>
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className={`flex flex-wrap items-center gap-2 mt-1 ${isUser ? 'justify-end' : 'justify-start'}`}>
           <span className="text-[10px] text-white/35">{formatTime(message.timestamp)}</span>

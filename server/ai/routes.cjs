@@ -1092,17 +1092,24 @@ async function handleChatStream(req, res, historyMap) {
     const freshSystemMsg = systemPrompt
       ? (gameContext ? `${systemPrompt}\n\n[CURRENT STORY CONTEXT]\n${gameContext}` : systemPrompt)
       : null;
-    if (freshSystemMsg) {
+
+    // When the client supplies explicit conversation history (e.g. per-project
+    // Storyteller chat), rebuild cleanly from that history so switching projects
+    // or clearing chat never leaks stale cross-project turns.
+    if (Array.isArray(history)) {
+      chatHistory.length = 0;
+      if (freshSystemMsg) {
+        chatHistory.push({ role: 'system', content: freshSystemMsg });
+      }
+      for (const h of history) {
+        if (h?.role && h?.content) chatHistory.push({ role: h.role, content: h.content });
+      }
+    } else if (freshSystemMsg) {
       if (chatHistory.length === 0) {
         chatHistory.push({ role: 'system', content: freshSystemMsg });
       } else if (chatHistory[0]?.role === 'system') {
         // Keep the Storyteller up-to-date with the latest played scenes!
         chatHistory[0].content = freshSystemMsg;
-      }
-    }
-    if (Array.isArray(history) && chatHistory.length <= 1) {
-      for (const h of history) {
-        if (h?.role && h?.content) chatHistory.push({ role: h.role, content: h.content });
       }
     }
     chatHistory.push({ role: 'user', content: message });

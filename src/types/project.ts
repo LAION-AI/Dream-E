@@ -424,6 +424,7 @@ export interface Project {
     content: string;
     timestamp: number;
     includedInSceneId?: string;
+    appliedActions?: string[];
   }>;
 
   /**

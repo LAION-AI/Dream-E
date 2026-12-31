@@ -168,7 +168,7 @@ export default function AdventureEngine() {
   const [showApprovalOverlay, setShowApprovalOverlay] = useState(false);
   const [curiosityFacts, setCuriosityFacts] = useState<any[]>([]);
   const [characterMindStates, setCharacterMindStates] = useState<Record<string, any>>({});
-  const [storytellerMessages, setStorytellerMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string; timestamp: number; includedInSceneId?: string }>>([]);
+  const [storytellerMessages, setStorytellerMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string; timestamp: number; includedInSceneId?: string; appliedActions?: string[] }>>([]);
   const [storytellerIncludeInStory, setStorytellerIncludeInStory] = useState<boolean>(true);
   const [storytellerGenerating, setStorytellerGenerating] = useState(false);
   const [storytellerStreamText, setStorytellerStreamText] = useState('');
@@ -1121,7 +1121,7 @@ export default function AdventureEngine() {
   // Persist Storyteller chat + "In Story" toggle directly on the active Project
   const persistStorytellerState = useCallback(
     (
-      nextMessages: Array<{ role: 'user' | 'assistant'; content: string; timestamp: number; includedInSceneId?: string }>,
+      nextMessages: Array<{ role: 'user' | 'assistant'; content: string; timestamp: number; includedInSceneId?: string; appliedActions?: string[] }>,
       nextInclude: boolean,
       reason = 'storyteller-chat'
     ) => {
@@ -3088,11 +3088,240 @@ export default function AdventureEngine() {
   }, []);
 
   /**
+   * Strip any complete or in-progress `<<<ST_ACTIONS>>>` block from Storyteller
+   * output so the player only ever sees clean prose during streaming, in chat
+   * history, and in TTS read-aloud.
+   */
+  const stripStorytellerActionsForDisplay = useCallback((raw: string): string => {
+    if (!raw) return '';
+    // Strip complete blocks first
+    let cleaned = raw.replace(/<<<ST_ACTIONS>>>[\s\S]*?<<<\\?\/ST_ACTIONS>>>/g, '');
+    // Strip any unclosed action block during live streaming
+    const openIdx = cleaned.indexOf('<<<ST_ACTIONS>>>');
+    if (openIdx >= 0) {
+      cleaned = cleaned.slice(0, openIdx);
+    }
+    // Strip partial trailing delimiter prefix (e.g. "<<<", "<<<ST_ACT") while streaming
+    cleaned = cleaned.replace(/<(?:<(?:<(?:S(?:T(?:_(?:A(?:C(?:T(?:I(?:O(?:N(?:S(?:>(?:>(?:>)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/, '');
+    return cleaned.trimEnd();
+  }, []);
+
+  /**
+   * Parse and execute any agentic edit actions emitted by the Storyteller in a
+   * hidden `<<<ST_ACTIONS>>>[...json...]<<<\/ST_ACTIONS>>>` block.
+   * Updates both `useProjectStore` and `usePlayerStore` live and returns a list
+   * of crisp human-readable badges describing what was applied.
+   */
+  const executeStorytellerActions = useCallback((rawText: string): { cleanText: string; appliedActions: string[] } => {
+    const cleanText = stripStorytellerActionsForDisplay(rawText).trim();
+    const match =
+      rawText.match(/<<<ST_ACTIONS>>>([\s\S]*?)<<<\\?\/ST_ACTIONS>>>/) ||
+      rawText.match(/<<<ST_ACTIONS>>>([\s\S]*)$/);
+    if (!match) return { cleanText, appliedActions: [] };
+
+    let jsonBody = match[1].trim();
+    const fence = jsonBody.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
+    if (fence) jsonBody = fence[1].trim();
+
+    let actions: any[] = [];
+    try {
+      const parsed = JSON.parse(jsonBody);
+      actions = Array.isArray(parsed) ? parsed : [parsed];
+    } catch (e) {
+      console.warn('[Storyteller] Failed to parse ST_ACTIONS JSON:', e, jsonBody.slice(0, 300));
+      return { cleanText, appliedActions: [] };
+    }
+
+    const appliedActions: string[] = [];
+    const projStore = useProjectStore.getState();
+    const playerStore = usePlayerStore.getState();
+    const activeNodeId = playerStore.session?.currentNodeId || '';
+
+    const resolveSceneNode = (nodeIdRaw?: string) => {
+      const proj = useProjectStore.getState().currentProject;
+      if (!proj) return null;
+      if (!nodeIdRaw || nodeIdRaw === 'current' || nodeIdRaw === 'active') {
+        return proj.nodes.find((n) => n.id === activeNodeId && n.type === 'scene') || null;
+      }
+      return (
+        proj.nodes.find((n) => n.id === nodeIdRaw && n.type === 'scene') ||
+        proj.nodes.find((n) => n.type === 'scene' && n.label?.toLowerCase() === String(nodeIdRaw).toLowerCase()) ||
+        null
+      );
+    };
+
+    const resolveEntity = (idOrName?: string) => {
+      const proj = useProjectStore.getState().currentProject;
+      if (!proj || !idOrName) return null;
+      const ents = proj.entities || [];
+      return (
+        ents.find((e) => e.id === idOrName) ||
+        ents.find((e) => e.name.toLowerCase() === String(idOrName).toLowerCase()) ||
+        null
+      );
+    };
+
+    for (const act of actions) {
+      if (!act || typeof act !== 'object') continue;
+      const kind = String(act.action || '');
+
+      try {
+        if (kind === 'replaceInScene') {
+          const node = resolveSceneNode(act.nodeId);
+          const findStr = typeof act.find === 'string' ? act.find : '';
+          const replaceStr = typeof act.replace === 'string' ? act.replace : '';
+          if (node && findStr) {
+            const data = (node.data || {}) as Record<string, any>;
+            const oldText = String(data.storyText || '');
+            let newText = oldText;
+            if (oldText.includes(findStr)) {
+              newText = oldText.replace(findStr, replaceStr);
+            } else {
+              // Whitespace-tolerant fallback match
+              const escaped = findStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+              const re = new RegExp(escaped);
+              if (re.test(oldText)) {
+                newText = oldText.replace(re, replaceStr);
+              }
+            }
+            if (newText !== oldText) {
+              projStore.updateNode(node.id, { data: { ...data, storyText: newText } } as any);
+              const curScene = usePlayerStore.getState().currentScene;
+              if (curScene && curScene.nodeId === node.id) {
+                usePlayerStore.getState().setCurrentScene({ ...curScene, storyText: newText });
+              }
+              appliedActions.push(
+                node.id === activeNodeId ? 'Edited current scene wording' : `Edited scene "${node.label}"`
+              );
+            }
+          }
+        } else if (kind === 'updateSceneText') {
+          const node = resolveSceneNode(act.nodeId);
+          if (node && (typeof act.storyText === 'string' || typeof act.label === 'string' || Array.isArray(act.choices))) {
+            const data = (node.data || {}) as Record<string, any>;
+            const nextData: Record<string, any> = { ...data };
+            if (typeof act.storyText === 'string') nextData.storyText = act.storyText;
+            if (Array.isArray(act.choices) && act.choices.length > 0) {
+              const existingChoices = Array.isArray(data.choices) ? data.choices : [];
+              nextData.choices = act.choices.slice(0, 6).map((c: any, idx: number) => ({
+                id: existingChoices[idx]?.id || `choice_st_${Date.now()}_${idx}`,
+                label: typeof c === 'string' ? c : String(c?.label || c?.text || ''),
+              }));
+            }
+            const nodePatch: Record<string, any> = { data: nextData };
+            if (typeof act.label === 'string' && act.label.trim()) {
+              nodePatch.label = act.label.trim();
+            }
+            projStore.updateNode(node.id, nodePatch as any);
+            const curScene = usePlayerStore.getState().currentScene;
+            if (curScene && curScene.nodeId === node.id) {
+              usePlayerStore.getState().setCurrentScene({
+                ...curScene,
+                storyText: typeof nextData.storyText === 'string' ? nextData.storyText : curScene.storyText,
+                choices: Array.isArray(nextData.choices)
+                  ? nextData.choices.map((c: any) => ({ id: c.id, label: c.label, isAvailable: true }))
+                  : curScene.choices,
+              });
+            }
+            appliedActions.push(
+              node.id === activeNodeId ? 'Updated current scene' : `Updated scene "${nodePatch.label || node.label}"`
+            );
+          }
+        } else if (kind === 'updateEntity') {
+          const ent = resolveEntity(act.entityId || act.name);
+          if (ent) {
+            const updates: Record<string, any> = {};
+            if (typeof act.name === 'string' && act.name.trim()) updates.name = act.name.trim();
+            if (typeof act.description === 'string') updates.description = act.description;
+            if (typeof act.summary === 'string') updates.summary = act.summary;
+            if (typeof act.ttsVoice === 'string' && act.ttsVoice.trim()) updates.ttsVoice = act.ttsVoice.trim();
+            if (typeof act.isPlayerCharacter === 'boolean') updates.isPlayerCharacter = act.isPlayerCharacter;
+            if (act.profilePatch && typeof act.profilePatch === 'object' && !Array.isArray(act.profilePatch)) {
+              updates.profile = { ...(ent.profile || {}), ...act.profilePatch };
+            }
+            if (Array.isArray(act.stateChanges) && act.stateChanges.length > 0) {
+              const curNode = resolveSceneNode('current');
+              const prevHist = Array.isArray(ent.stateHistory) ? ent.stateHistory : [];
+              updates.stateHistory = [
+                ...prevHist,
+                {
+                  sceneId: activeNodeId || 'storyteller_edit',
+                  sceneLabel: curNode?.label || 'Storyteller Edit',
+                  sceneSummary: 'Direct Storyteller edit',
+                  timestamp: Date.now(),
+                  stateChanges: act.stateChanges.map((s: any) => String(s)),
+                },
+              ];
+            }
+            if (Object.keys(updates).length > 0) {
+              projStore.updateEntity(ent.id, updates);
+              appliedActions.push(`Updated ${updates.name || ent.name}`);
+            }
+          }
+        } else if (kind === 'createEntity') {
+          const name = typeof act.name === 'string' ? act.name.trim() : '';
+          if (name) {
+            const validCats = ['character', 'location', 'object', 'concept'];
+            const category = validCats.includes(act.category) ? act.category : 'character';
+            const newEntity: any = {
+              id: `entity_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              category,
+              name,
+              description: typeof act.description === 'string' ? act.description : '',
+              summary: typeof act.summary === 'string' ? act.summary : undefined,
+              ttsVoice: typeof act.ttsVoice === 'string' ? act.ttsVoice : undefined,
+              isPlayerCharacter: Boolean(act.isPlayerCharacter),
+              profile: act.profile && typeof act.profile === 'object' ? act.profile : undefined,
+              stateHistory: [],
+            };
+            projStore.addEntity(newEntity);
+            appliedActions.push(`Created ${category}: ${name}`);
+          }
+        } else if (kind === 'deleteEntity') {
+          const ent = resolveEntity(act.entityId || act.name);
+          if (ent) {
+            projStore.deleteEntity(ent.id);
+            appliedActions.push(`Removed entity: ${ent.name}`);
+          }
+        } else if (kind === 'updateVariable') {
+          const varName = typeof act.name === 'string' ? act.name.trim() : '';
+          if (varName && 'value' in act) {
+            usePlayerStore.getState().updateVariable(varName, act.value);
+            const proj = useProjectStore.getState().currentProject;
+            const globalVar = proj?.globalVariables?.find((v) => v.name === varName);
+            if (globalVar) {
+              projStore.updateVariable(globalVar.id, { defaultValue: act.value } as any);
+            }
+            appliedActions.push(`Set ${varName} = ${JSON.stringify(act.value)}`);
+          }
+        } else if (kind === 'updateProjectTitle') {
+          const title = typeof act.title === 'string' ? act.title.trim() : '';
+          if (title) {
+            projStore.updateProjectInfo({ title });
+            appliedActions.push(`Renamed project to "${title}"`);
+          }
+        }
+      } catch (err) {
+        console.warn('[Storyteller] Failed executing action:', act, err);
+      }
+    }
+
+    if (appliedActions.length > 0) {
+      const updatedProj = useProjectStore.getState().currentProject;
+      if (updatedProj) {
+        usePlayerStore.setState({ project: updatedProj });
+      }
+      persistCheckpointRef.current?.('storyteller-agent-edit');
+    }
+
+    return { cleanText, appliedActions };
+  }, [stripStorytellerActionsForDisplay]);
+
+  /**
    * Handle sending a message to "The Storyteller" AI chat.
-   * Streams the response via SSE from the /api/storyteller-chat endpoint,
-   * using the same writer API settings as the scene writer. The storyteller
-   * has access to game context (current scene, entities, etc.) but acts as
-   * a friendly narrator/DM persona rather than the scene writer.
+   * Streams the response via SSE from /api/v2/ai/storyteller-chat with the
+   * COMPLETE verbatim wording of every scene, all entity profiles/histories,
+   * live variables, and agentic live-edit execution when requested.
    */
   const handleStorytellerSend = useCallback(async (text: string) => {
     const userMsg = { role: 'user' as const, content: text, timestamp: Date.now() };
@@ -3105,15 +3334,15 @@ export default function AdventureEngine() {
     setStorytellerGenerating(true);
     setStorytellerStreamText('');
 
-    // Build FULL game context for the storyteller — same as the OW writer sees
+    // Build FULL VERBATIM game context for the storyteller (complete scene texts + full profiles!)
     const project = useProjectStore.getState().currentProject;
     const playerSession = usePlayerStore.getState().session;
     if (!project || !playerSession) return;
 
     let gameContext = '';
     try {
-      const { getGameContext } = await import('@/services/gameStateAPI.context');
-      gameContext = getGameContext();
+      const { buildStorytellerFullContext } = await import('@/services/gameStateAPI.context');
+      gameContext = buildStorytellerFullContext(project, playerSession);
     } catch {
       gameContext = `Project: ${project.info.title}\nScene: ${playerSession.currentNodeId}`;
     }
@@ -3156,21 +3385,30 @@ export default function AdventureEngine() {
             const parsed = JSON.parse(line.slice(6));
             if (parsed.type === 'text') {
               fullText += parsed.text;
-              setStorytellerStreamText(fullText);
+              setStorytellerStreamText(stripStorytellerActionsForDisplay(fullText));
             }
           } catch {}
         }
       }
 
-      const assistantMsg = { role: 'assistant' as const, content: fullText, timestamp: Date.now() };
+      const { cleanText, appliedActions } = executeStorytellerActions(fullText);
+      const displayContent =
+        cleanText ||
+        (appliedActions.length > 0 ? `Done — applied: ${appliedActions.join(', ')}.` : fullText.trim());
+      const assistantMsg = {
+        role: 'assistant' as const,
+        content: displayContent,
+        timestamp: Date.now(),
+        ...(appliedActions.length > 0 ? { appliedActions } : {}),
+      };
       const finalMsgs = [...storytellerMessagesRef.current, assistantMsg];
       setStorytellerMessages(finalMsgs);
       persistStorytellerState(finalMsgs, storytellerIncludeRef.current, 'storyteller-reply');
       setStorytellerGenerating(false);
       setStorytellerStreamText('');
-      // If TTS is turned ON, immediately read the Storyteller's reply aloud (just like a scene)!
-      if (useImageGenStore.getState().tts.enabled && fullText.trim().length > 0) {
-        startTTS(fullText, '__storyteller__', { preserveNodeAudio: true });
+      // If TTS is turned ON, immediately read ONLY the clean prose aloud (never JSON)!
+      if (useImageGenStore.getState().tts.enabled && displayContent.length > 0) {
+        startTTS(displayContent, '__storyteller__', { preserveNodeAudio: true });
       }
     }).catch(err => {
       if (err.name === 'AbortError') {
@@ -3187,7 +3425,7 @@ export default function AdventureEngine() {
       setStorytellerGenerating(false);
       setStorytellerStreamText('');
     });
-  }, [persistStorytellerState, startTTS]);
+  }, [persistStorytellerState, startTTS, stripStorytellerActionsForDisplay, executeStorytellerActions]);
 
   // ── Graph-Aware Back / Forward & In-Player Branching Helpers ──
   const liveGraphProject = useProjectStore((s) => s.currentProject) || project;

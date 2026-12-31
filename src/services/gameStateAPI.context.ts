@@ -16,9 +16,10 @@
  */
 
 import { useProjectStore } from '@/stores/useProjectStore';
+import { computeShortestScenePath } from '@/utils/graphDepth';
 // CHARACTER_DEPTH_GUIDE is now in the system prompt, not the context.
 import type {
-  Project, StoryNode, Entity, Variable,
+  Project, StoryNode, Entity, Variable, GameSession,
   StoryRootNodeData, PlotNodeData, ActNodeData,
   CoWriteSceneData, ShotNodeData, RelationshipEdgeData,
 } from '@/types';
@@ -290,4 +291,220 @@ function buildCowriteContext(project: Project): string[] {
   }
 
   return lines;
+}
+
+/**
+ * =============================================================================
+ * FULL VERBATIM STORYTELLER CONTEXT BUILDER
+ * =============================================================================
+ *
+ * Unlike `getGameContext()` (which truncates scenes to 120 chars for quick
+ * editor overview), this builder gives "Ask the Storyteller" the COMPLETE
+ * verbatim wording of the entire active branch (plus alternate branches),
+ * every entity's full profile/description/stateHistory, live variable values,
+ * choices, and exact IDs so the Storyteller can quote exact lines, research
+ * continuity across the entire game, and perform direct agentic edits when asked.
+ */
+export function buildStorytellerFullContext(
+  project: Project | null,
+  session: GameSession | null
+): string {
+  if (!project) return '[No project open]';
+
+  const scenes = project.nodes.filter((n: StoryNode) => n.type === 'scene');
+  const sceneMap = new Map<string, StoryNode>(scenes.map((s) => [s.id, s]));
+  const edges = project.edges || [];
+  const entities = project.entities || [];
+  const variables = project.globalVariables || [];
+  const startNodeId = project.settings?.startNodeId || scenes[0]?.id || '';
+  const currentNodeId = session?.currentNodeId || startNodeId;
+
+  // Determine chronological active story branch from start → currentNodeId
+  let activePathIds: string[] = [];
+  if (startNodeId && currentNodeId) {
+    activePathIds = computeShortestScenePath(project.nodes, edges, startNodeId, currentNodeId);
+  }
+  if (activePathIds.length === 0 && session?.history && session.history.length > 0) {
+    activePathIds = [...session.history, currentNodeId].filter(
+      (id, idx, arr) => id && sceneMap.has(id) && arr.indexOf(id) === idx
+    );
+  }
+  if (activePathIds.length === 0 && currentNodeId && sceneMap.has(currentNodeId)) {
+    activePathIds = [currentNodeId];
+  }
+
+  const activeSet = new Set(activePathIds);
+  const otherScenes = scenes.filter((s) => !activeSet.has(s.id));
+
+  // Helper to format a scene with FULL verbatim wording
+  const formatScene = (node: StoryNode, stepLabel: string, verbatim: boolean): string => {
+    const data = (node.data || {}) as Record<string, unknown>;
+    const isCurrent = node.id === currentNodeId;
+    const isStart = node.id === startNodeId;
+    const flags = [
+      isStart ? '★START' : '',
+      isCurrent ? '★CURRENT ACTIVE SCENE' : '',
+    ].filter(Boolean).join(' · ');
+
+    const lines: string[] = [];
+    lines.push(`### ${stepLabel} [${node.id}] "${node.label || 'Untitled'}"${flags ? ` (${flags})` : ''}`);
+
+    const playerAction = typeof data.playerAction === 'string' ? data.playerAction.trim() : '';
+    if (playerAction) {
+      lines.push(`Player Action that led here: "${playerAction}"`);
+    }
+
+    const speakerName = typeof data.speakerName === 'string' ? data.speakerName.trim() : '';
+    if (speakerName && speakerName !== 'Narrator') {
+      lines.push(`Speaker: ${speakerName}`);
+    }
+
+    const storyText = typeof data.storyText === 'string' ? data.storyText : '';
+    const summary = typeof data.summary === 'string' ? data.summary.trim() : '';
+    if (verbatim) {
+      lines.push(`VERBATIM SCENE TEXT:\n"""\n${storyText || '(empty)'}\n"""`);
+    } else {
+      lines.push(`SUMMARY (older scene compressed for context budget): ${summary || storyText.slice(0, 450)}`);
+    }
+
+    const choices = (data.choices as Array<{ id: string; label: string }>) || [];
+    if (choices.length > 0) {
+      const choiceLines = choices.map((c) => {
+        const edge = edges.find((e) => e.source === node.id && e.sourceHandle === c.id);
+        return `  - [${c.id}] "${c.label}"${edge ? ` → ${edge.target}` : ''}`;
+      });
+      lines.push(`Choices:\n${choiceLines.join('\n')}`);
+    }
+
+    // Include mind states / floating goals on the current or recent scenes
+    if (isCurrent) {
+      const floatingGoals = data.floatingGoals as string[] | undefined;
+      if (Array.isArray(floatingGoals) && floatingGoals.length > 0) {
+        lines.push(`Active Floating Plot Hooks: ${floatingGoals.join(' | ')}`);
+      }
+      const mindStates = data.characterMindStates as Record<string, Record<string, string>> | undefined;
+      if (mindStates && typeof mindStates === 'object' && Object.keys(mindStates).length > 0) {
+        lines.push(`Character Mind States (current scene): ${JSON.stringify(mindStates)}`);
+      }
+    }
+
+    return lines.join('\n');
+  };
+
+  // Keep total context comfortable (~88k chars) so Antigravity stays in fast
+  // single-shot streaming mode while ALWAYS preserving at least the 25 most
+  // recent scenes 100% verbatim!
+  const MAX_TOTAL_CHARS = 88_000;
+
+  // Build Entities section (full details!)
+  const entityBlocks: string[] = [];
+  for (const e of entities) {
+    const eLines: string[] = [];
+    const roleTag = e.isPlayerCharacter ? ' [PLAYER CHARACTER]' : '';
+    const voiceTag = e.ttsVoice ? ` [ttsVoice: ${e.ttsVoice}]` : '';
+    const imgTag = e.referenceImage ? ' [hasRefImage]' : ' [noRefImage]';
+    eLines.push(`- [${e.id}] (${e.category})${roleTag} **${e.name}**${voiceTag}${imgTag}`);
+    if (e.summary) eLines.push(`  Summary: ${e.summary}`);
+    if (e.description) eLines.push(`  Description: ${e.description}`);
+    if (e.profile && Object.keys(e.profile).length > 0) {
+      eLines.push(`  Profile: ${JSON.stringify(e.profile)}`);
+    }
+    if (Array.isArray(e.stateHistory) && e.stateHistory.length > 0) {
+      const recentHist = e.stateHistory.slice(-10).map((ev) =>
+        `[${ev.sceneLabel || ev.sceneId}]: ${(ev.stateChanges || []).join('; ')}`
+      );
+      eLines.push(`  State History: ${recentHist.join(' | ')}`);
+    }
+    entityBlocks.push(eLines.join('\n'));
+  }
+
+  // Build Variables section (with live session values!)
+  const sessionVars = session?.variables || {};
+  const varLines = variables.map((v: Variable) => {
+    const liveVal = v.name in sessionVars ? sessionVars[v.name] : v.defaultValue;
+    return `  - [${v.id}] ${v.name} (${v.type}): current=${JSON.stringify(liveVal)} (default=${JSON.stringify(v.defaultValue)})${v.description ? ` — ${v.description}` : ''}`;
+  });
+  for (const [k, v] of Object.entries(sessionVars)) {
+    if (!variables.some((gv) => gv.name === k)) {
+      varLines.push(`  - [session] ${k} = ${JSON.stringify(v)}`);
+    }
+  }
+
+  // Build active branch scenes — try 100% verbatim first; only compress very old
+  // scenes (>25 scenes back) if total size exceeds MAX_TOTAL_CHARS.
+  const activeScenes = activePathIds
+    .map((id) => sceneMap.get(id))
+    .filter((n): n is StoryNode => !!n);
+
+  const staticOverhead =
+    entityBlocks.join('\n').length +
+    varLines.join('\n').length +
+    (project.notes?.length || 0) +
+    2000;
+
+  let activeSceneBlocks = activeScenes.map((node, idx) =>
+    formatScene(node, `Scene ${idx + 1}/${activeScenes.length}`, true)
+  );
+
+  let totalChars = staticOverhead + activeSceneBlocks.join('\n\n').length;
+  if (totalChars > MAX_TOTAL_CHARS && activeScenes.length > 25) {
+    const keepVerbatimFrom = activeScenes.length - 25;
+    activeSceneBlocks = activeScenes.map((node, idx) =>
+      formatScene(node, `Scene ${idx + 1}/${activeScenes.length}`, idx >= keepVerbatimFrom)
+    );
+    totalChars = staticOverhead + activeSceneBlocks.join('\n\n').length;
+  }
+
+  // Build alternate / off-branch scenes if any exist
+  const otherSceneBlocks: string[] = [];
+  if (otherScenes.length > 0) {
+    const remainingBudget = Math.max(0, MAX_TOTAL_CHARS - totalChars);
+    let used = 0;
+    for (let i = 0; i < otherScenes.length; i++) {
+      const node = otherScenes[i];
+      const fullBlock = formatScene(node, `Alt-Branch Scene ${i + 1}`, true);
+      if (used + fullBlock.length <= remainingBudget) {
+        otherSceneBlocks.push(fullBlock);
+        used += fullBlock.length;
+      } else {
+        otherSceneBlocks.push(formatScene(node, `Alt-Branch Scene ${i + 1}`, false));
+      }
+    }
+  }
+
+  const currentSceneNode = sceneMap.get(currentNodeId);
+  const sections: string[] = [
+    `# FULL LIVE GAME STATE (COMPLETE VERBATIM ACCESS)`,
+    `Project Title: "${project.info.title}"`,
+    `Project ID: ${project.id}`,
+    `Start Node ID: ${startNodeId || '(none)'}`,
+    `CURRENT ACTIVE SCENE ID: ${currentNodeId || '(none)'}${currentSceneNode ? ` ("${currentSceneNode.label}")` : ''}`,
+    `Total Scenes in Project: ${scenes.length} (${activeScenes.length} on active branch, ${otherScenes.length} on alternate branches)`,
+    '',
+    `## ACTIVE STORY BRANCH — COMPLETE VERBATIM SCENES (${activeScenes.length})`,
+    ...(activeSceneBlocks.length > 0 ? activeSceneBlocks : ['(no scenes yet)']),
+  ];
+
+  if (otherSceneBlocks.length > 0) {
+    sections.push(
+      '',
+      `## ALTERNATE / SIDE-BRANCH SCENES (${otherScenes.length})`,
+      ...otherSceneBlocks
+    );
+  }
+
+  sections.push(
+    '',
+    `## ALL ENTITIES — FULL PROFILES & STATE HISTORIES (${entities.length})`,
+    ...(entityBlocks.length > 0 ? entityBlocks : ['(none)']),
+    '',
+    `## GAME VARIABLES — LIVE VALUES (${varLines.length})`,
+    ...(varLines.length > 0 ? varLines : ['(none)'])
+  );
+
+  if (project.notes && project.notes.trim()) {
+    sections.push('', `## AUTHOR / PROJECT NOTES`, project.notes.trim());
+  }
+
+  return sections.join('\n');
 }
