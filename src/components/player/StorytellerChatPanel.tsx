@@ -15,7 +15,7 @@
 
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { BookOpen, X, Send, Mic, MicOff, Loader2, Volume2, VolumeX } from 'lucide-react';
+import { BookOpen, X, Send, Mic, MicOff, Loader2, Volume2, VolumeX, Sparkles, Trash2 } from 'lucide-react';
 import { transcribeAudioBlob, pickSupportedAudioMime } from '@/services/asrService';
 
 // --- Types ---
@@ -24,6 +24,7 @@ export interface StorytellerMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
+  includedInSceneId?: string;
 }
 
 interface StorytellerChatPanelProps {
@@ -36,6 +37,9 @@ interface StorytellerChatPanelProps {
   ttsState?: 'idle' | 'loading' | 'playing' | 'disabled';
   onReadAloud?: (text: string) => void;
   onStopTTS?: () => void;
+  includeInStory?: boolean;
+  onToggleIncludeInStory?: () => void;
+  onClearChat?: () => void;
 }
 
 // --- Rich Markdown Renderer (safe React nodes, handles streaming mid-token cleanly) ---
@@ -221,6 +225,9 @@ export default function StorytellerChatPanel({
   ttsState = 'idle',
   onReadAloud,
   onStopTTS,
+  includeInStory = true,
+  onToggleIncludeInStory,
+  onClearChat,
 }: StorytellerChatPanelProps) {
   const [visible, setVisible] = useState(false);
   const [inputText, setInputText] = useState('');
@@ -414,6 +421,35 @@ export default function StorytellerChatPanel({
           </div>
 
           <div className="flex items-center gap-1.5 flex-shrink-0">
+            {onToggleIncludeInStory && (
+              <button
+                type="button"
+                onClick={onToggleIncludeInStory}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold border transition-colors ${
+                  includeInStory
+                    ? 'bg-amber-500/25 border-amber-400/50 text-amber-100'
+                    : 'bg-white/5 border-white/15 text-white/55 hover:text-white/80'
+                }`}
+                title={
+                  includeInStory
+                    ? 'Storyteller-Gespräche fließen automatisch in die nächste Szene ein'
+                    : 'Rein Out-of-Character — fließt NICHT in die Story ein'
+                }
+              >
+                <Sparkles size={12} className={includeInStory ? 'text-amber-300' : 'text-white/40'} />
+                <span>In Story: {includeInStory ? 'AN' : 'AUS'}</span>
+              </button>
+            )}
+            {messages.length > 0 && onClearChat && !isGenerating && (
+              <button
+                type="button"
+                onClick={onClearChat}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-white/45 hover:text-red-300 transition-colors"
+                title="Clear Storyteller chat history"
+              >
+                <Trash2 size={15} />
+              </button>
+            )}
             {ttsPlayingOrLoading && (
               <button
                 onClick={() => onStopTTS?.()}
@@ -463,6 +499,7 @@ export default function StorytellerChatPanel({
               key={i}
               message={msg}
               ttsState={ttsState}
+              includeInStory={includeInStory}
               onReadAloud={onReadAloud}
               onStopTTS={onStopTTS}
             />
@@ -582,11 +619,13 @@ export default function StorytellerChatPanel({
 function MessageBubble({
   message,
   ttsState,
+  includeInStory,
   onReadAloud,
   onStopTTS,
 }: {
   message: StorytellerMessage;
   ttsState: 'idle' | 'loading' | 'playing' | 'disabled';
+  includeInStory: boolean;
   onReadAloud?: (text: string) => void;
   onStopTTS?: () => void;
 }) {
@@ -626,8 +665,14 @@ function MessageBubble({
           )}
         </div>
 
-        <div className={`flex items-center gap-2 mt-1 ${isUser ? 'justify-end' : 'justify-start'}`}>
+        <div className={`flex flex-wrap items-center gap-2 mt-1 ${isUser ? 'justify-end' : 'justify-start'}`}>
           <span className="text-[10px] text-white/35">{formatTime(message.timestamp)}</span>
+          {!isUser && message.includedInSceneId && (
+            <span className="text-[10px] text-emerald-300/75">✓ In Szene übernommen</span>
+          )}
+          {!isUser && !message.includedInSceneId && includeInStory && (
+            <span className="text-[10px] text-amber-300/75">→ Fließt in nächste Szene ein</span>
+          )}
           {!isUser && onReadAloud && (
             <button
               type="button"

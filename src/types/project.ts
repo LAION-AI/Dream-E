@@ -415,6 +415,24 @@ export interface Project {
   notes?: string;
 
   /**
+   * Persistent "Ask the Storyteller" meta-conversation log for Open World mode.
+   * Stored with the project so discussions survive restarts & sync across devices,
+   * and unconsumed messages can automatically flow into the next generated scene.
+   */
+  storytellerChat?: Array<{
+    role: 'user' | 'assistant';
+    content: string;
+    timestamp: number;
+    includedInSceneId?: string;
+  }>;
+
+  /**
+   * Whether Storyteller chat exchanges since the last scene should flow into
+   * the Open World writer's context (default: true).
+   */
+  storytellerIncludeInStory?: boolean;
+
+  /**
    * Chat message history.
    * Stores conversation between the user and the AI assistant.
    * Persisted with the project so context is not lost between sessions.

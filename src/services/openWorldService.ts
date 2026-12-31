@@ -759,7 +759,9 @@ export function generateOpenWorldScene(
   /** User-uploaded images attached to the player's action (for reference image assignment) */
   userUploadedImages?: Array<{ base64: string; label: string }>,
   /** Fired the moment "sceneText" finishes streaming (while metadata JSON is still completing) — triggers early TTS! */
-  onSceneTextComplete?: (sceneText: string) => void
+  onSceneTextComplete?: (sceneText: string) => void,
+  /** Optional Storyteller meta-chat messages since last scene to weave into the writer context */
+  storytellerChatExchange?: Array<{ role: string; content: string }>
 ): () => void {
   const controller = new AbortController();
 
@@ -771,7 +773,7 @@ export function generateOpenWorldScene(
       const contextStart = Date.now();
       onStatus({ phase: 'building_context', detail: 'Gathering story context...' });
 
-      let context = buildOpenWorldContext(project, session, userAction);
+      let context = buildOpenWorldContext(project, session, userAction, undefined, storytellerChatExchange);
       const contextMs = Date.now() - contextStart;
       console.log(
         `[OpenWorld] Context built in ${contextMs}ms: ~${context.estimatedTokens} tokens (${context.userMessage.length} chars), ` +
@@ -1398,7 +1400,8 @@ export async function generateQuickReply(
   callbacks?: {
     onTextDelta?: (partialReply: string) => void;
     onReplyTextComplete?: (replyText: string) => void;
-  }
+  },
+  storytellerChatExchange?: Array<{ role: string; content: string }>
 ): Promise<QuickReplyResult> {
   const currentNode = project.nodes.find((n) => n.id === session.currentNodeId);
   const nodeData = (currentNode?.data || {}) as Record<string, unknown>;
@@ -1419,10 +1422,19 @@ export async function generateQuickReply(
     })
     .join('\n');
 
+  const stBlock =
+    storytellerChatExchange && storytellerChatExchange.length > 0
+      ? `[STORYTELLER CHAT — between scenes (incorporate these player insights/direction naturally)]:\n` +
+        storytellerChatExchange
+          .map((m) => `  ${m.role === 'user' ? 'Player' : 'Storyteller'}: ${m.content}`)
+          .join('\n')
+      : '';
+
   const promptBody = [
     `[CURRENT SCENE LABEL]: ${currentNode?.label || 'Current Scene'}`,
     entityBrief ? `[PRESENT CHARACTERS & CONTEXT]:\n${entityBrief}` : '',
     `[CURRENT SCENE TEXT SO FAR]:\n${currentStoryText.slice(-3500)}`,
+    stBlock,
     `[PLAYER QUICK ACTION / QUESTION (stay in this scene)]:\n${userMessage}`,
     `Respond ONLY with the JSON object containing hiddenAntiClicheReasoning, replyText, and choices (in that exact key order so replyText streams live).`,
   ]

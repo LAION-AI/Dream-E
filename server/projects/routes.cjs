@@ -553,9 +553,22 @@ function mergeDivergedProjects(existingObj, incomingObj) {
   for (const v of (existingObj?.globalVariables || [])) varsMap.set(v.id || v.name, v);
   for (const v of (incomingObj?.globalVariables || [])) varsMap.set(v.id || v.name, v);
 
+  // Union storytellerChat messages across devices by timestamp+role
+  const stChatMap = new Map();
+  for (const m of (existingObj?.storytellerChat || [])) stChatMap.set(`${m.timestamp}_${m.role}`, m);
+  for (const m of (incomingObj?.storytellerChat || [])) {
+    const k = `${m.timestamp}_${m.role}`;
+    const prev = stChatMap.get(k);
+    stChatMap.set(k, prev?.includedInSceneId && !m.includedInSceneId ? { ...m, includedInSceneId: prev.includedInSceneId } : m);
+  }
+  const mergedStorytellerChat = Array.from(stChatMap.values())
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
+    .slice(-40);
+
   const mergedObj = {
     ...existingObj,
     ...incomingObj,
+    ...(mergedStorytellerChat.length > 0 ? { storytellerChat: mergedStorytellerChat } : {}),
     info: {
       ...(existingObj?.info || {}),
       ...(incomingObj?.info || {}),

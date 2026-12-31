@@ -168,9 +168,14 @@ export default function AdventureEngine() {
   const [showApprovalOverlay, setShowApprovalOverlay] = useState(false);
   const [curiosityFacts, setCuriosityFacts] = useState<any[]>([]);
   const [characterMindStates, setCharacterMindStates] = useState<Record<string, any>>({});
-  const [storytellerMessages, setStorytellerMessages] = useState<any[]>([]);
+  const [storytellerMessages, setStorytellerMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string; timestamp: number; includedInSceneId?: string }>>([]);
+  const [storytellerIncludeInStory, setStorytellerIncludeInStory] = useState<boolean>(true);
   const [storytellerGenerating, setStorytellerGenerating] = useState(false);
   const [storytellerStreamText, setStorytellerStreamText] = useState('');
+  const storytellerMessagesRef = useRef(storytellerMessages);
+  storytellerMessagesRef.current = storytellerMessages;
+  const storytellerIncludeRef = useRef(storytellerIncludeInStory);
+  storytellerIncludeRef.current = storytellerIncludeInStory;
   /** Tracks player overrides to character mind states, injected into next scene context */
   const mindStateOverridesRef = useRef<Record<string, Record<string, string>>>({});
   /** Abort function for an in-progress storyteller chat request */
@@ -1112,6 +1117,64 @@ export default function AdventureEngine() {
       prevImageRef.current = undefined;
     }
   }, [currentScene?.backgroundImage]);
+
+  // Persist Storyteller chat + "In Story" toggle directly on the active Project
+  const persistStorytellerState = useCallback(
+    (
+      nextMessages: Array<{ role: 'user' | 'assistant'; content: string; timestamp: number; includedInSceneId?: string }>,
+      nextInclude: boolean,
+      reason = 'storyteller-chat'
+    ) => {
+      const trimmed = nextMessages.slice(-40);
+      const unsup = suppressHistoryRecording();
+      useProjectStore.setState((state: any) => {
+        if (!state.currentProject) return;
+        state.currentProject.storytellerChat = trimmed;
+        state.currentProject.storytellerIncludeInStory = nextInclude;
+        state.isDirty = true;
+      });
+      unsup();
+      persistCheckpointRef.current?.(reason);
+    },
+    []
+  );
+
+  // Hydrate persisted Storyteller chat & toggle whenever a project loads
+  const hydratedStProjectRef = useRef<string | null>(null);
+  useEffect(() => {
+    const liveProj = useProjectStore.getState().currentProject || project;
+    if (!liveProj || hydratedStProjectRef.current === liveProj.id) return;
+    hydratedStProjectRef.current = liveProj.id;
+    if (Array.isArray(liveProj.storytellerChat) && liveProj.storytellerChat.length > 0) {
+      setStorytellerMessages(liveProj.storytellerChat);
+    } else {
+      setStorytellerMessages([]);
+    }
+    setStorytellerIncludeInStory(liveProj.storytellerIncludeInStory !== false);
+  }, [project?.id]);
+
+  // Helper: collect unconsumed Storyteller messages to weave into the next scene/quick reply
+  const getPendingStorytellerExchange = useCallback((): Array<{ role: string; content: string }> => {
+    if (!storytellerIncludeRef.current) return [];
+    const pending = storytellerMessagesRef.current
+      .filter((m) => !m.includedInSceneId)
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
+    return pending;
+  }, []);
+
+  // Helper: mark unconsumed Storyteller messages as applied to a generated scene
+  const markStorytellerConsumed = useCallback(
+    (sceneId: string) => {
+      if (!storytellerIncludeRef.current) return;
+      const cur = storytellerMessagesRef.current;
+      if (!cur.some((m) => !m.includedInSceneId)) return;
+      const updated = cur.map((m) => (m.includedInSceneId ? m : { ...m, includedInSceneId: sceneId }));
+      setStorytellerMessages(updated);
+      persistStorytellerState(updated, storytellerIncludeRef.current, 'storyteller-consumed');
+    },
+    [persistStorytellerState]
+  );
 
   // Track the last processed node to detect save game loads
   const lastProcessedNodeRef = useRef<string | null>(null);
@@ -2179,6 +2242,7 @@ export default function AdventureEngine() {
     }
 
     try {
+      const pendingStExchange = getPendingStorytellerExchange();
       const res = await generateQuickReply(
         latestProject,
         session,
@@ -2207,8 +2271,13 @@ export default function AdventureEngine() {
               startTTS(completedReply, targetNodeId, { preserveNodeAudio: true });
             }
           },
-        }
+        },
+        pendingStExchange.length > 0 ? pendingStExchange : undefined
       );
+
+      if (pendingStExchange.length > 0) {
+        markStorytellerConsumed(targetNodeId);
+      }
 
       const updatedStoryText = `${baseStoryText}${res.replyText.trim()}`;
 
@@ -2317,6 +2386,10 @@ export default function AdventureEngine() {
     const sourceNodeId = session.currentNodeId;
 
     const freshProject = useProjectStore.getState().currentProject || project;
+    const pendingStExchange = getPendingStorytellerExchange();
+    if (pendingStExchange.length > 0) {
+      console.log(`[AdventureEngine] Injecting ${pendingStExchange.length} Storyteller chat message(s) into next scene context!`);
+    }
 
     const abort = generateOpenWorldScene(
       freshProject,
@@ -2400,6 +2473,9 @@ export default function AdventureEngine() {
 
         if (nodeInfo) {
           console.log(`[AdventureEngine] OW scene ready — node ${nodeInfo.nodeId} created, auto-advancing seamlessly!`);
+          if (pendingStExchange.length > 0) {
+            markStorytellerConsumed(nodeInfo.nodeId);
+          }
           // CONTINUOUS SAVE #1: Persist scene text + graph edge immediately on generation!
           persistCheckpoint('ow-text-ready');
           // Seamless auto-transition (zero dead click, zero re-typing from char 0!)
@@ -2510,7 +2586,8 @@ export default function AdventureEngine() {
           console.log('[OpenWorld] Early multi-voice TTS started right on sceneText completion');
           startTTS(completedSceneText, '__early_ow__');
         }
-      }
+      },
+      pendingStExchange.length > 0 ? pendingStExchange : undefined
     );
 
     owAbortRef.current = abort;
@@ -3019,39 +3096,31 @@ export default function AdventureEngine() {
    */
   const handleStorytellerSend = useCallback(async (text: string) => {
     const userMsg = { role: 'user' as const, content: text, timestamp: Date.now() };
-    setStorytellerMessages(prev => [...prev, userMsg]);
+    const priorHistory = storytellerMessagesRef.current
+      .slice(-16)
+      .map((m) => ({ role: m.role, content: m.content }));
+    const withUser = [...storytellerMessagesRef.current, userMsg];
+    setStorytellerMessages(withUser);
+    persistStorytellerState(withUser, storytellerIncludeRef.current, 'storyteller-user-msg');
     setStorytellerGenerating(true);
     setStorytellerStreamText('');
-
-    // Get writer settings for API call — reuse the scene writer config
-    const settings = useImageGenStore.getState();
-    const writer = settings.writer;
-    const apiKey = writer.provider === 'gemini' ? (writer.apiKey || settings.googleApiKey) : writer.apiKey;
 
     // Build FULL game context for the storyteller — same as the OW writer sees
     const project = useProjectStore.getState().currentProject;
     const playerSession = usePlayerStore.getState().session;
     if (!project || !playerSession) return;
 
-    // Use the same context builder as the OW writer so the Storyteller
-    // has complete knowledge of the story, characters, and game state.
-    // Import dynamically to avoid circular deps.
     let gameContext = '';
     try {
       const { getGameContext } = await import('@/services/gameStateAPI.context');
       gameContext = getGameContext();
     } catch {
-      // Fallback if import fails
       gameContext = `Project: ${project.info.title}\nScene: ${playerSession.currentNodeId}`;
     }
 
-    // Use the dedicated Storyteller system prompt
     const { STORYTELLER_CHAT_SYSTEM_PROMPT } = await import('@/stores/useImageGenStore');
     const systemPrompt = STORYTELLER_CHAT_SYSTEM_PROMPT;
 
-    // Call the storyteller chat endpoint via SSE streaming.
-    // The endpoint may not exist yet — the other agent may need to create it.
-    // For robustness, fall back gracefully if the endpoint doesn't exist.
     const controller = new AbortController();
     storytellerAbortRef.current = () => controller.abort();
 
@@ -3062,15 +3131,14 @@ export default function AdventureEngine() {
         message: text,
         systemPrompt,
         gameContext,
+        history: priorHistory,
       }),
       signal: controller.signal,
     }).then(async (res) => {
       if (!res.ok) {
-        // If the endpoint doesn't exist yet, show a friendly error
         const errText = await res.text().catch(() => 'Unknown error');
         throw new Error(`Storyteller API error (${res.status}): ${errText}`);
       }
-      // Stream SSE response
       const reader = res.body!.getReader();
       const decoder = new TextDecoder();
       let fullText = '';
@@ -3090,14 +3158,14 @@ export default function AdventureEngine() {
               fullText += parsed.text;
               setStorytellerStreamText(fullText);
             }
-          } catch {
-            // Ignore non-JSON SSE lines
-          }
+          } catch {}
         }
       }
 
       const assistantMsg = { role: 'assistant' as const, content: fullText, timestamp: Date.now() };
-      setStorytellerMessages(prev => [...prev, assistantMsg]);
+      const finalMsgs = [...storytellerMessagesRef.current, assistantMsg];
+      setStorytellerMessages(finalMsgs);
+      persistStorytellerState(finalMsgs, storytellerIncludeRef.current, 'storyteller-reply');
       setStorytellerGenerating(false);
       setStorytellerStreamText('');
       // If TTS is turned ON, immediately read the Storyteller's reply aloud (just like a scene)!
@@ -3109,10 +3177,9 @@ export default function AdventureEngine() {
         console.log('[Storyteller] Chat aborted by user');
       } else {
         console.error('[Storyteller] Chat error:', err);
-        // Add an error message so the user knows what happened
         const errorMsg = {
           role: 'assistant' as const,
-          content: `(The Storyteller is unavailable right now. Error: ${err.message || 'Unknown error'}. The /api/storyteller-chat endpoint may need to be created.)`,
+          content: `(The Storyteller is unavailable right now. Error: ${err.message || 'Unknown error'}.)`,
           timestamp: Date.now(),
         };
         setStorytellerMessages(prev => [...prev, errorMsg]);
@@ -3120,7 +3187,7 @@ export default function AdventureEngine() {
       setStorytellerGenerating(false);
       setStorytellerStreamText('');
     });
-  }, []);
+  }, [persistStorytellerState, startTTS]);
 
   // ── Graph-Aware Back / Forward & In-Player Branching Helpers ──
   const liveGraphProject = useProjectStore((s) => s.currentProject) || project;
@@ -4451,7 +4518,7 @@ export default function AdventureEngine() {
         />
       )}
 
-      {/* Storyteller Chat — Ask the Storyteller (Full screen on mobile, drawer on desktop, with Markdown, ASR & TTS!) */}
+      {/* Storyteller Chat — Ask the Storyteller (Full screen on mobile, drawer on desktop, with Markdown, ASR, TTS & Story Integration!) */}
       {showStorytellerChat && (
         <StorytellerChatPanel
           messages={storytellerMessages}
@@ -4463,6 +4530,18 @@ export default function AdventureEngine() {
           ttsState={ttsEnabled ? ttsState : 'disabled'}
           onReadAloud={(text) => startTTS(text, '__storyteller__', { preserveNodeAudio: true, force: true })}
           onStopTTS={stopTTS}
+          includeInStory={storytellerIncludeInStory}
+          onToggleIncludeInStory={() => {
+            const next = !storytellerIncludeInStory;
+            setStorytellerIncludeInStory(next);
+            persistStorytellerState(storytellerMessagesRef.current, next, 'storyteller-toggle');
+          }}
+          onClearChat={() => {
+            stopTTS();
+            setStorytellerMessages([]);
+            persistStorytellerState([], storytellerIncludeRef.current, 'storyteller-clear');
+            authFetch('/api/v2/ai/chat-reset', { method: 'POST' }).catch(() => {});
+          }}
         />
       )}
     </div>

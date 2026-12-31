@@ -212,8 +212,20 @@ export function mergeLocalAndServerProjects(localProj: Project, serverProj: Proj
     }
   }
 
+  const stChatMap = new Map<string, any>();
+  for (const m of (serverProj.storytellerChat || [])) stChatMap.set(`${m.timestamp}_${m.role}`, m);
+  for (const m of (localProj.storytellerChat || [])) {
+    const k = `${m.timestamp}_${m.role}`;
+    const prev = stChatMap.get(k);
+    stChatMap.set(k, prev?.includedInSceneId && !m.includedInSceneId ? { ...m, includedInSceneId: prev.includedInSceneId } : m);
+  }
+  const mergedStorytellerChat = Array.from(stChatMap.values())
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
+    .slice(-40);
+
   const merged: Project = {
     ...serverProj,
+    ...(mergedStorytellerChat.length > 0 ? { storytellerChat: mergedStorytellerChat } : {}),
     info: {
       ...serverProj.info,
       ...localProj.info,
