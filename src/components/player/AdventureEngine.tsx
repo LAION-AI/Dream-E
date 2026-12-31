@@ -471,11 +471,10 @@ export default function AdventureEngine() {
       state.voiceover = null;
     }
 
-    // Start new voiceover if valid — but NOT if TTS streaming is already playing/loading.
-    // TTS manages its own playback via TTSPlayer; once done it stores the final URL
-    // on the scene with autoplay=false, so this block won't double-play.
+    // Start new voiceover if valid — skip completely if user turned TTS OFF in Settings!
+    const ttsEnabledSetting = useImageGenStore.getState().tts.enabled;
     const ttsActive = ttsNodeRef.current !== null;
-    if (voiceoverUrl && autoplay && !ttsActive && isValidAudioUrl(voiceoverUrl)) {
+    if (ttsEnabledSetting && voiceoverUrl && autoplay && !ttsActive && isValidAudioUrl(voiceoverUrl)) {
       console.log('[Audio] Starting voiceover');
       const voiceover = createHowl(voiceoverUrl, false, targetVolume);
       if (voiceover) {
@@ -890,10 +889,10 @@ export default function AdventureEngine() {
    * Start TTS for given text, targeting a specific scene node.
    * Can be called before the scene is even displayed (early-start when sceneText closes!).
    */
-  const startTTS = useCallback((text: string, targetNodeId: string, opts?: { preserveNodeAudio?: boolean }) => {
+  const startTTS = useCallback((text: string, targetNodeId: string, opts?: { preserveNodeAudio?: boolean; force?: boolean }) => {
     const settings = useImageGenStore.getState();
     // Server manages OpenRouter (google/gemini-3.8-flash-lite-tts) & Gemini TTS credentials
-    if (!settings.tts.enabled) return;
+    if (!settings.tts.enabled && !opts?.force) return;
     if (!text || text.trim().length < 5) return;
 
     const preserveNodeAudio = !!opts?.preserveNodeAudio;
@@ -1041,6 +1040,28 @@ export default function AdventureEngine() {
 
     startTTS(currentScene.storyText, currentScene.nodeId);
   }, [currentScene?.nodeId, startTTS]);
+
+  // Subscribe reactively to TTS enabled setting so turning TTS OFF in Settings
+  // IMMEDIATELY stops any active TTS or scene voiceover and skips all future TTS!
+  const ttsEnabled = useImageGenStore((s) => s.tts.enabled);
+
+  useEffect(() => {
+    if (!ttsEnabled) {
+      ttsHandleRef.current?.cancel();
+      ttsPlayerRef.current?.stop();
+      ttsHandleRef.current = null;
+      ttsPlayerRef.current = null;
+      ttsNodeRef.current = null;
+      setTtsState('idle');
+      if (audioStateRef.current.voiceover) {
+        try {
+          audioStateRef.current.voiceover.stop();
+          audioStateRef.current.voiceover.unload();
+        } catch {}
+        audioStateRef.current.voiceover = null;
+      }
+    }
+  }, [ttsEnabled]);
 
   // Cleanup TTS on unmount
   useEffect(() => {
@@ -3079,6 +3100,10 @@ export default function AdventureEngine() {
       setStorytellerMessages(prev => [...prev, assistantMsg]);
       setStorytellerGenerating(false);
       setStorytellerStreamText('');
+      // If TTS is turned ON, immediately read the Storyteller's reply aloud (just like a scene)!
+      if (useImageGenStore.getState().tts.enabled && fullText.trim().length > 0) {
+        startTTS(fullText, '__storyteller__', { preserveNodeAudio: true });
+      }
     }).catch(err => {
       if (err.name === 'AbortError') {
         console.log('[Storyteller] Chat aborted by user');
@@ -3355,7 +3380,17 @@ export default function AdventureEngine() {
     navigate(destPath);
   };
 
-  const liveEntities = useProjectStore.getState().currentProject?.entities || project.entities || [];
+  const rawEntities = useProjectStore.getState().currentProject?.entities || project.entities || [];
+  // Sort so ALL characters (PC first, then all NPCs) come first, followed by locations & objects
+  const liveEntities = [...rawEntities].sort((a, b) => {
+    const rank = (e: Entity) =>
+      e.isPlayerCharacter ? 0
+        : e.category === 'character' ? 1
+          : e.category === 'location' ? 2
+            : e.category === 'object' ? 3
+              : 4;
+    return rank(a) - rank(b);
+  });
   const activeSceneImageSrc = currentScene.backgroundImage || prevImage || prevImageRef.current;
 
   return (
@@ -3460,6 +3495,23 @@ export default function AdventureEngine() {
             >
               <Sparkles size={14} />
               <span>Portraits ({pendingProposals.length})</span>
+            </button>
+          )}
+
+          {/* Ask the Storyteller — Always accessible on Mobile APK & Desktop! */}
+          {openWorldMode && (
+            <button
+              onClick={() => setShowStorytellerChat(true)}
+              className="relative flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-amber-950/65 hover:bg-amber-900/75 border border-amber-400/35 text-amber-200 hover:text-amber-100 text-xs transition-colors"
+              title="Ask the Storyteller (Chat, Voice & TTS)"
+            >
+              <BookOpen size={16} className="text-amber-300" />
+              <span className="hidden sm:inline">Storyteller</span>
+              {storytellerMessages.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-amber-400/30 text-amber-100 text-[10px] font-mono">
+                  {storytellerMessages.length}
+                </span>
+              )}
             </button>
           )}
 
@@ -3704,8 +3756,8 @@ export default function AdventureEngine() {
             </div>
 
             {liveEntities.length > 0 && (
-              <div className="flex items-center gap-2 overflow-x-auto py-0.5 px-0.5 scrollbar-hide">
-                {liveEntities.slice(0, 8).map((ent) => (
+              <div className="flex items-center gap-2 overflow-x-auto touch-pan-x py-0.5 px-0.5 scrollbar-thin">
+                {liveEntities.map((ent) => (
                   <button
                     key={ent.id}
                     onClick={() => {
@@ -3790,10 +3842,10 @@ export default function AdventureEngine() {
               </div>
             </div>
 
-            {/* Horizontal Cast Avatar Strip */}
+            {/* Horizontal Cast Avatar Strip — ALL characters & world entities, freely scrollable! */}
             {liveEntities.length > 0 && (
-              <div className="flex items-center gap-1.5 overflow-x-auto touch-pan-x py-0.5 px-0.5 scrollbar-hide">
-                {liveEntities.slice(0, 10).map((ent) => (
+              <div className="flex items-center gap-1.5 overflow-x-auto touch-pan-x py-0.5 px-0.5 scrollbar-hide" style={{ WebkitOverflowScrolling: 'touch' }}>
+                {liveEntities.map((ent) => (
                   <button
                     key={ent.id}
                     onClick={() => {
@@ -4093,48 +4145,6 @@ export default function AdventureEngine() {
       {/* Open World Status Box */}
       {openWorldMode && (
         <StatusBox statuses={owStatuses} isGenerating={owGenerating} />
-      )}
-
-      {/* Side panel icons — hidden on narrow phones in split mode to avoid overlapping content */}
-      {openWorldMode && !isLoading && (
-        <div className="hidden md:flex fixed right-3 bottom-4 z-30 flex-row gap-2">
-          {/* Curiosity — Fun Facts */}
-          <button
-            onClick={() => setShowCuriosity(true)}
-            disabled={curiosityFacts.length === 0}
-            className="p-3 rounded-xl transition-all disabled:opacity-30"
-            style={{ background: 'rgba(245, 158, 11, 0.15)', border: '1px solid rgba(245, 158, 11, 0.3)' }}
-            title="Curiosity — Fun Facts"
-          >
-            <Lightbulb size={22} style={{ color: '#f59e0b' }} />
-          </button>
-
-          {/* Character Lens — Mind States */}
-          <button
-            onClick={() => setShowCharacterLens(true)}
-            disabled={Object.keys(characterMindStates).length === 0}
-            className="p-3 rounded-xl transition-all disabled:opacity-30"
-            style={{ background: 'rgba(249, 115, 22, 0.15)', border: '1px solid rgba(249, 115, 22, 0.3)' }}
-            title="Character Lens — Mind States"
-          >
-            <Eye size={22} style={{ color: '#f97316' }} />
-          </button>
-
-          {/* Ask the Storyteller — Chat */}
-          <button
-            onClick={() => setShowStorytellerChat(true)}
-            className="p-3 rounded-xl transition-all relative"
-            style={{ background: 'rgba(180, 83, 9, 0.15)', border: '1px solid rgba(180, 83, 9, 0.3)' }}
-            title="Ask the Storyteller"
-          >
-            <BookOpen size={22} style={{ color: '#b45309' }} />
-            {storytellerMessages.length > 0 && (
-              <span className="absolute -top-1 -right-1 w-4 h-4 bg-amber-500 rounded-full text-[9px] text-black flex items-center justify-center font-bold">
-                {storytellerMessages.length}
-              </span>
-            )}
-          </button>
-        </div>
       )}
 
       {/* Open World Debug: bottom-left button group (Desktop only) */}
@@ -4441,7 +4451,7 @@ export default function AdventureEngine() {
         />
       )}
 
-      {/* Storyteller Chat — Chat with the AI narrator/DM */}
+      {/* Storyteller Chat — Ask the Storyteller (Full screen on mobile, drawer on desktop, with Markdown, ASR & TTS!) */}
       {showStorytellerChat && (
         <StorytellerChatPanel
           messages={storytellerMessages}
@@ -4449,6 +4459,10 @@ export default function AdventureEngine() {
           onClose={() => setShowStorytellerChat(false)}
           isGenerating={storytellerGenerating}
           streamingText={storytellerStreamText}
+          ttsEnabled={ttsEnabled}
+          ttsState={ttsEnabled ? ttsState : 'disabled'}
+          onReadAloud={(text) => startTTS(text, '__storyteller__', { preserveNodeAudio: true, force: true })}
+          onStopTTS={stopTTS}
         />
       )}
     </div>

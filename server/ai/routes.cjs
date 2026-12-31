@@ -1089,11 +1089,16 @@ async function handleChatStream(req, res, historyMap) {
 
     if (!historyMap.has(userId)) historyMap.set(userId, []);
     const chatHistory = historyMap.get(userId);
-    if (chatHistory.length === 0 && systemPrompt) {
-      chatHistory.push({
-        role: 'system',
-        content: gameContext ? `${systemPrompt}\n\n[CURRENT STORY CONTEXT]\n${gameContext}` : systemPrompt,
-      });
+    const freshSystemMsg = systemPrompt
+      ? (gameContext ? `${systemPrompt}\n\n[CURRENT STORY CONTEXT]\n${gameContext}` : systemPrompt)
+      : null;
+    if (freshSystemMsg) {
+      if (chatHistory.length === 0) {
+        chatHistory.push({ role: 'system', content: freshSystemMsg });
+      } else if (chatHistory[0]?.role === 'system') {
+        // Keep the Storyteller up-to-date with the latest played scenes!
+        chatHistory[0].content = freshSystemMsg;
+      }
     }
     if (Array.isArray(history) && chatHistory.length <= 1) {
       for (const h of history) {
@@ -1109,13 +1114,20 @@ async function handleChatStream(req, res, historyMap) {
     let assistantResponse = '';
 
     if (provider === 'antigravity') {
+      let streamedAny = false;
       const result = await agyChat(chatHistory, {
         model: model || 'gemini-helium-medium',
         requireJson: false,
         signal: abortController.signal,
+        onDelta: (delta) => {
+          streamedAny = true;
+          if (!aborted && !res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: 'text', text: delta })}\n\n`);
+          }
+        },
       });
       assistantResponse = result.content;
-      if (!aborted && !res.writableEnded) {
+      if (!streamedAny && !aborted && !res.writableEnded) {
         res.write(`data: ${JSON.stringify({ type: 'text', text: assistantResponse })}\n\n`);
       }
     } else if (provider === 'gemini' || provider === 'hyprlab') {

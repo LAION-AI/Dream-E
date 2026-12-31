@@ -279,33 +279,47 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
           </div>
         )}
 
-        {/* Audio & Background Music Controls — Always Instant (even offline!) */}
+        {/* Audio, Background Music & Voice TTS Controls — Always Instant (even offline!) */}
         <section className="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/30 space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              {musicEnabled ? (
+              {musicEnabled || ttsEnabled ? (
                 <Music size={16} className="text-emerald-300" />
               ) : (
                 <VolumeX size={16} className="text-gray-400" />
               )}
               <div>
-                <h3 className="text-sm font-semibold text-white">Audio &amp; Background Music</h3>
+                <h3 className="text-sm font-semibold text-white">Audio, Music &amp; Voice (TTS)</h3>
                 <p className="text-[11px] text-gray-400">
-                  Auto-matched RPG ambient music &amp; narration volume levels
+                  Toggle RPG music or narration TTS completely ON / OFF
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => updatePlayerPrefs({ musicEnabled: !musicEnabled })}
-              className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors border ${
-                musicEnabled
-                  ? 'bg-emerald-600/80 border-emerald-400/50 text-white'
-                  : 'bg-white/10 border-white/15 text-gray-300'
-              }`}
-            >
-              {musicEnabled ? 'Music ON' : 'Music OFF'}
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => updatePlayerPrefs({ musicEnabled: !musicEnabled })}
+                className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors border ${
+                  musicEnabled
+                    ? 'bg-emerald-600/80 border-emerald-400/50 text-white'
+                    : 'bg-white/10 border-white/15 text-gray-300'
+                }`}
+              >
+                {musicEnabled ? 'Music ON' : 'Music OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => updateTTS({ enabled: !ttsEnabled })}
+                className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors border ${
+                  ttsEnabled
+                    ? 'bg-sky-600/85 border-sky-400/50 text-white'
+                    : 'bg-white/10 border-white/15 text-gray-300'
+                }`}
+                title="Completely enable or skip all TTS narration (scenes, quick mode & Storyteller)"
+              >
+                {ttsEnabled ? 'TTS ON' : 'TTS OFF'}
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
@@ -327,15 +341,16 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
             <div>
               <div className="flex items-center justify-between text-xs text-gray-300 mb-1">
                 <span>Voice / TTS Volume</span>
-                <span className="font-mono text-sky-300">{Math.round(playerPrefs.voiceVolume * 100)}%</span>
+                <span className="font-mono text-sky-300">{ttsEnabled ? `${Math.round(playerPrefs.voiceVolume * 100)}%` : 'OFF'}</span>
               </div>
               <input
                 type="range"
                 min={0}
                 max={100}
                 value={Math.round(playerPrefs.voiceVolume * 100)}
+                disabled={!ttsEnabled}
                 onChange={(e) => updatePlayerPrefs({ voiceVolume: Number(e.target.value) / 100 })}
-                className="w-full accent-sky-400"
+                className="w-full accent-sky-400 disabled:opacity-40"
               />
             </div>
             <div>
