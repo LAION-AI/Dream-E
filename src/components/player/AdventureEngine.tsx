@@ -41,7 +41,12 @@ import { useProjectStore, suppressHistoryRecording, cancelPendingAutoSave } from
 import { useEditorStore } from '@stores/useEditorStore';
 import { useImageGenStore } from '@stores/useImageGenStore';
 import { authFetch } from '@services/authService';
-import { streamTTS, TTSPlayer } from '@/services/ttsService';
+import {
+  streamTTS,
+  TTSPlayer,
+  createStreamingTTSSession,
+  type StreamingTTSSession,
+} from '@/services/ttsService';
 import * as projectsDB from '@/db/projectsDB';
 import type { Project, SceneNode, StoryNode, StoryEdge, ModifierNode, SceneDisplayData, PlayerChoice, Entity, EntityCategory } from '@/types';
 import HUD from './HUD';
@@ -877,8 +882,17 @@ export default function AdventureEngine() {
   //   3. Prevent double playback when voiceover URL lands on the scene
   const ttsPlayerRef = useRef<TTSPlayer | null>(null);
   const ttsHandleRef = useRef<{ cancel: () => void } | null>(null);
+  const streamingTtsRef = useRef<StreamingTTSSession | null>(null);
   const ttsNodeRef = useRef<string | null>(null);  // nodeId that TTS is generating for
   const [ttsState, setTtsState] = useState<'idle' | 'loading' | 'playing' | 'disabled'>('idle');
+  const [ttsWarning, setTtsWarning] = useState<string | null>(null);
+  const ttsWarningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showTtsWarning = useCallback((msg: string) => {
+    setTtsWarning(msg);
+    if (ttsWarningTimerRef.current) clearTimeout(ttsWarningTimerRef.current);
+    ttsWarningTimerRef.current = setTimeout(() => setTtsWarning(null), 10_000);
+  }, []);
 
   // Early TTS + Seamless Streaming Transition refs:
   // Allow TTS to start the instant "sceneText" finishes streaming (while metadata JSON is still completing)
@@ -904,9 +918,12 @@ export default function AdventureEngine() {
     // Don't re-generate if already generating full scene TTS for this node (Quick Replies always interrupt cleanly)
     if (!preserveNodeAudio && ttsNodeRef.current === targetNodeId) return;
 
-    // Cancel previous TTS & pre-recorded voiceover cleanly
+    // Cancel previous TTS, incremental streaming TTS & pre-recorded voiceover cleanly
+    streamingTtsRef.current?.cancel();
+    streamingTtsRef.current = null;
     ttsHandleRef.current?.cancel();
     ttsPlayerRef.current?.stop();
+    setTtsWarning(null);
     if (audioStateRef.current.voiceover) {
       try {
         audioStateRef.current.voiceover.stop();
@@ -919,11 +936,20 @@ export default function AdventureEngine() {
     setTtsState('loading');
 
     const voiceVolume = (preferences.voiceVolume ?? 1) * (preferences.masterVolume ?? 1);
-    const player = new TTSPlayer(voiceVolume);
+    const player = new TTSPlayer(voiceVolume, () => {
+      // Only transition to idle once the LAST queued chunk has truly finished playing!
+      setTtsState('idle');
+      ttsNodeRef.current = null;
+      if (player.playErrorCount > 0) {
+        showTtsWarning(
+          `TTS: ${player.playErrorCount} audio segment(s) had a playback issue (${player.lastPlayError || 'audio interrupted'}).`
+        );
+      }
+    });
     ttsPlayerRef.current = player;
     const projectEntities = useProjectStore.getState().currentProject?.entities || [];
 
-    console.log(`[TTS] Starting chunked multi-voice TTS for ${preserveNodeAudio ? 'quick reply in ' : 'node '}${targetNodeId}`);
+    console.log(`[TTS] Starting resilient chunked multi-voice TTS for ${preserveNodeAudio ? 'quick reply in ' : 'node '}${targetNodeId}`);
 
     const handle = streamTTS(
       text,
@@ -931,7 +957,7 @@ export default function AdventureEngine() {
       (chunk) => {
         console.log(`[TTS] Chunk ${chunk.index} ready (${chunk.speaker || 'Narrator'} / ${chunk.voice || 'default'})`);
         setTtsState('playing');
-        player.enqueue(chunk.dataUrl);
+        player.enqueue(chunk.dataUrl, `${chunk.speaker || 'Narrator'} #${chunk.index}`);
       },
       // onAllDone — store final concatenated audio on the scene node (unless quick-reply segment)
       (finalDataUrl) => {
@@ -940,9 +966,8 @@ export default function AdventureEngine() {
             ? earlyTtsTargetNodeRef.current
             : targetNodeId;
 
-        console.log(`[TTS] All chunks done (${preserveNodeAudio ? 'quick reply' : resolvedNodeId || 'early-ow-pending'})`);
-        setTtsState('idle');
-        ttsNodeRef.current = null;
+        console.log(`[TTS] All chunks generated (${preserveNodeAudio ? 'quick reply' : resolvedNodeId || 'early-ow-pending'})`);
+        player.markStreamComplete();
 
         if (preserveNodeAudio) return;
 
@@ -972,14 +997,95 @@ export default function AdventureEngine() {
           });
         }
       },
-      projectEntities
+      projectEntities,
+      (warningMsg) => {
+        showTtsWarning(warningMsg);
+        player.markStreamComplete();
+      }
     );
 
+    // Ensure player.markStreamComplete() always runs even if all chunks failed
+    handle.finalAudio.finally(() => {
+      player.markStreamComplete();
+    });
+
     ttsHandleRef.current = handle;
-  }, [preferences.voiceVolume, preferences.masterVolume]);
+  }, [preferences.voiceVolume, preferences.masterVolume, showTtsWarning]);
+
+  /**
+   * Create an incremental sentence-level StreamingTTSSession that begins
+   * generating & playing speech the instant the FIRST >= 8-word sentence
+   * streams from the story writer (while the rest of the scene is still writing!).
+   */
+  const createLiveStreamingTTS = useCallback(
+    (targetNodeId: string, opts?: { preserveNodeAudio?: boolean }): StreamingTTSSession | null => {
+      const settings = useImageGenStore.getState();
+      if (!settings.tts.enabled) return null;
+
+      const preserveNodeAudio = !!opts?.preserveNodeAudio;
+      streamingTtsRef.current?.cancel();
+      streamingTtsRef.current = null;
+      ttsHandleRef.current?.cancel();
+      ttsPlayerRef.current?.stop();
+      setTtsWarning(null);
+      if (audioStateRef.current.voiceover) {
+        try {
+          audioStateRef.current.voiceover.stop();
+          audioStateRef.current.voiceover.unload();
+        } catch {}
+        audioStateRef.current.voiceover = null;
+      }
+
+      ttsNodeRef.current = preserveNodeAudio ? `${targetNodeId}_quick_${Date.now()}` : targetNodeId;
+      const voiceVolume = (preferences.voiceVolume ?? 1) * (preferences.masterVolume ?? 1);
+      const projectEntities = useProjectStore.getState().currentProject?.entities || [];
+
+      const session = createStreamingTTSSession({
+        entities: projectEntities,
+        volume: voiceVolume,
+        minWordsFirstChunk: 8,
+        onStateChange: (st) => {
+          setTtsState(st);
+          if (st === 'idle') ttsNodeRef.current = null;
+        },
+        onAllGenerated: (finalDataUrl) => {
+          if (preserveNodeAudio) return;
+          const resolvedNodeId =
+            targetNodeId === '__early_ow__' ? earlyTtsTargetNodeRef.current : targetNodeId;
+          if (!resolvedNodeId) {
+            earlyTtsPendingAudioRef.current = finalDataUrl;
+            return;
+          }
+          const projStore = useProjectStore.getState();
+          const node = projStore.currentProject?.nodes.find((n) => n.id === resolvedNodeId);
+          if (node) {
+            projStore.updateNode(resolvedNodeId, {
+              data: { ...(node.data as any), voiceoverAudio: finalDataUrl, voiceoverAutoplay: true },
+            } as any);
+            persistCheckpointRef.current?.('tts-ready');
+          }
+          const playerScene = usePlayerStore.getState().currentScene;
+          if (playerScene && playerScene.nodeId === resolvedNodeId) {
+            usePlayerStore.getState().setCurrentScene({
+              ...playerScene,
+              voiceover: getBlobUrl(finalDataUrl),
+              voiceoverAutoplay: false,
+            });
+          }
+        },
+        onWarning: (warningMsg) => showTtsWarning(warningMsg),
+      });
+
+      streamingTtsRef.current = session;
+      return session;
+    },
+    [preferences.voiceVolume, preferences.masterVolume, showTtsWarning]
+  );
 
   /** Stop any active TTS generation and playback */
   const stopTTS = useCallback(() => {
+    streamingTtsRef.current?.cancel();
+    streamingTtsRef.current = null;
     ttsHandleRef.current?.cancel();
     ttsPlayerRef.current?.stop();
     ttsHandleRef.current = null;
@@ -1052,12 +1158,15 @@ export default function AdventureEngine() {
 
   useEffect(() => {
     if (!ttsEnabled) {
+      streamingTtsRef.current?.cancel();
+      streamingTtsRef.current = null;
       ttsHandleRef.current?.cancel();
       ttsPlayerRef.current?.stop();
       ttsHandleRef.current = null;
       ttsPlayerRef.current = null;
       ttsNodeRef.current = null;
       setTtsState('idle');
+      setTtsWarning(null);
       if (audioStateRef.current.voiceover) {
         try {
           audioStateRef.current.voiceover.stop();
@@ -1071,8 +1180,10 @@ export default function AdventureEngine() {
   // Cleanup TTS on unmount
   useEffect(() => {
     return () => {
+      streamingTtsRef.current?.cancel();
       ttsHandleRef.current?.cancel();
       ttsPlayerRef.current?.stop();
+      if (ttsWarningTimerRef.current) clearTimeout(ttsWarningTimerRef.current);
     };
   }, []);
 
@@ -2243,6 +2354,7 @@ export default function AdventureEngine() {
 
     try {
       const pendingStExchange = getPendingStorytellerExchange();
+      const quickLiveTts = createLiveStreamingTTS(targetNodeId, { preserveNodeAudio: true });
       const res = await generateQuickReply(
         latestProject,
         session,
@@ -2250,8 +2362,12 @@ export default function AdventureEngine() {
         userAction,
         undefined,
         {
-          // Stream reply tokens live into the current scene!
+          // Stream reply tokens live into the current scene + fire sentence-level TTS on first >= 8 words!
           onTextDelta: (partialReply) => {
+            if (quickLiveTts) {
+              quickLiveTts.pushText(partialReply);
+              if (quickLiveTts.hasStarted()) quickTtsStarted = true;
+            }
             const liveCur = usePlayerStore.getState().currentScene;
             if (liveCur && liveCur.nodeId === targetNodeId) {
               setCurrentScene({
@@ -2263,12 +2379,15 @@ export default function AdventureEngine() {
               }
             }
           },
-          // Start multi-voice Gemini Flash TTS the instant replyText closes (while choices still stream!)
+          // Flush any remaining tail sentence the instant replyText closes!
           onReplyTextComplete: (completedReply) => {
-            if (!quickTtsStarted && completedReply.trim().length > 0) {
+            if (completedReply.trim().length > 0) {
               quickTtsStarted = true;
-              console.log('[QuickMode] Early multi-voice TTS started right on replyText completion');
-              startTTS(completedReply, targetNodeId, { preserveNodeAudio: true });
+              if (quickLiveTts) {
+                quickLiveTts.finish(completedReply);
+              } else {
+                startTTS(completedReply, targetNodeId, { preserveNodeAudio: true });
+              }
             }
           },
         },
@@ -2337,11 +2456,14 @@ export default function AdventureEngine() {
         }
       }, 100);
 
-      // Fallback TTS start if early callback didn't trigger (e.g. plain prose fallback)
-      if (!quickTtsStarted) {
+      // Flush or fallback TTS if early callback didn't finish (idempotent if already finished)
+      if (quickLiveTts) {
+        quickLiveTts.finish(res.replyText);
+      } else if (!quickTtsStarted) {
         startTTS(res.replyText, targetNodeId, { preserveNodeAudio: true });
       }
     } catch (err) {
+      streamingTtsRef.current?.cancel();
       console.error('[AdventureEngine] Quick reply failed:', err);
       // Restore original story text cleanly if quick reply failed before producing anything
       const liveCur = usePlayerStore.getState().currentScene;
@@ -2391,6 +2513,10 @@ export default function AdventureEngine() {
       console.log(`[AdventureEngine] Injecting ${pendingStExchange.length} Storyteller chat message(s) into next scene context!`);
     }
 
+    // Prepare live sentence-level streaming TTS so speech starts as soon as the
+    // very first >= 8-word sentence streams in from the story writer!
+    const liveOwTts = createLiveStreamingTTS('__early_ow__');
+
     const abort = generateOpenWorldScene(
       freshProject,
       session,
@@ -2399,9 +2525,15 @@ export default function AdventureEngine() {
       (status) => {
         setOwStatuses((prev) => [...prev, status]);
       },
-      // onTextDelta — live decoded sceneText prefix streamed word-by-word!
+      // onTextDelta — live decoded sceneText prefix streamed word-by-word + sentence-level early TTS!
       (fullPartialSceneText) => {
         setOwStreamText(fullPartialSceneText);
+        if (liveOwTts && fullPartialSceneText) {
+          liveOwTts.pushText(fullPartialSceneText);
+          if (liveOwTts.hasStarted()) {
+            earlyTtsStartedRef.current = true;
+          }
+        }
       },
       // onComplete — full structured JSON is ready.
       // Create the scene node + edge, save immediately, and seamlessly auto-advance!
@@ -2488,6 +2620,7 @@ export default function AdventureEngine() {
       },
       // onError
       (errorMsg) => {
+        liveOwTts?.cancel();
         setOwGenerating(false);
         console.error('[OpenWorld] Error:', errorMsg);
       },
@@ -2579,12 +2712,17 @@ export default function AdventureEngine() {
         persistCheckpoint('ow-entity-image-ready');
       },
       attachedImages,
-      // onSceneTextComplete — fire Early Multi-Voice TTS immediately while LLM finishes metadata JSON!
+      // onSceneTextComplete — flush any final tail sentence into our live sentence-level streaming TTS!
       (completedSceneText) => {
-        if (!earlyTtsStartedRef.current && completedSceneText.trim().length > 0) {
+        if (completedSceneText.trim().length > 0) {
           earlyTtsStartedRef.current = true;
-          console.log('[OpenWorld] Early multi-voice TTS started right on sceneText completion');
-          startTTS(completedSceneText, '__early_ow__');
+          if (liveOwTts) {
+            console.log('[OpenWorld] Flushing final tail sentence to live streaming TTS');
+            liveOwTts.finish(completedSceneText);
+          } else {
+            console.log('[OpenWorld] Early multi-voice TTS started right on sceneText completion');
+            startTTS(completedSceneText, '__early_ow__');
+          }
         }
       },
       pendingStExchange.length > 0 ? pendingStExchange : undefined
@@ -4454,6 +4592,25 @@ export default function AdventureEngine() {
       {/* Open World Status Box */}
       {openWorldMode && (
         <StatusBox statuses={owStatuses} isGenerating={owGenerating} />
+      )}
+
+      {/* Subtle TTS Warning / Recovery Explanation Toast (only shown if a segment failed after 3 retries) */}
+      {ttsWarning && (
+        <div
+          className="fixed top-[6.2rem] right-2.5 z-40 max-w-[min(86vw,22rem)] flex items-start gap-2 px-3 py-2 rounded-xl bg-amber-950/90 backdrop-blur-md border border-amber-500/45 shadow-xl text-xs text-amber-100"
+          role="status"
+        >
+          <Volume2 size={14} className="text-amber-300 mt-0.5 flex-shrink-0" />
+          <span className="leading-snug flex-1">{ttsWarning}</span>
+          <button
+            type="button"
+            onClick={() => setTtsWarning(null)}
+            className="text-amber-200/70 hover:text-white text-sm leading-none px-0.5"
+            title="Dismiss notice"
+          >
+            ×
+          </button>
+        </div>
       )}
 
       {/* Open World Debug: bottom-left button group (Desktop only) */}

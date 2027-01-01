@@ -647,13 +647,42 @@ function extractStreamingJsonString(
   };
 }
 
+/** Extract a completed top-level JSON boolean field (e.g. "reuseImage") from partial JSON */
+function extractStreamingJsonBoolean(rawJson: string, fieldName: string): boolean | null {
+  const m = new RegExp(`"${fieldName}"\\s*:\\s*(true|false)\\b`).exec(rawJson);
+  if (!m) return null;
+  return m[1] === 'true';
+}
+
+/** Extract a completed top-level JSON string array field (e.g. "presentEntityIds") from partial JSON */
+function extractStreamingJsonStringArray(rawJson: string, fieldName: string): string[] | null {
+  const m = new RegExp(`"${fieldName}"\\s*:\\s*\\[([\\s\\S]*?)\\]`).exec(rawJson);
+  if (!m) return null;
+  try {
+    const arr = JSON.parse(`[${m[1]}]`);
+    return Array.isArray(arr) ? arr.map((x) => String(x)).filter(Boolean) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface EarlyImageCaptionPayload {
+  imagePrompt: string;
+  presentEntityIds: string[];
+  usePreviousSceneImage: boolean;
+  reuseImage: boolean;
+}
+
 /**
  * Send the context to the open-world endpoint and stream back the response.
  * Now sends separate systemPrompt + userMessage along with writer provider config.
  * Optionally includes entity reference images for Gemini multimodal context.
  * When `extractField` is provided (e.g. "sceneText" or "replyText"), incrementally
  * extracts and streams that decoded JSON string live to `onTextDelta` and fires
- * `onFieldComplete` the instant the closing quote arrives (allowing early TTS!).
+ * `onFieldComplete` the instant the closing quote arrives.
+ * When `onEarlyImageCaptionReady` is provided, fires the instant `"imagePrompt"`
+ * finishes closing in the stream so image generation starts IN PARALLEL while
+ * `sceneText` is still being written!
  */
 async function streamOpenWorldResponse(
   systemPrompt: string,
@@ -664,7 +693,8 @@ async function streamOpenWorldResponse(
   userUploadedImages: Array<{ base64: string; label: string }> = [],
   extractField?: string,
   onFieldComplete?: (completedText: string) => void,
-  storyArchive?: string
+  storyArchive?: string,
+  onEarlyImageCaptionReady?: (payload: EarlyImageCaptionPayload) => void
 ): Promise<string> {
   // Use the server-side /api/v2/ai/open-world endpoint, forwarding the player's
   // selected Story Writer provider & model so switching models in Settings
@@ -697,6 +727,7 @@ async function streamOpenWorldResponse(
   let buffer = '';
   let lastExtracted = '';
   let fieldCompleted = false;
+  let earlyImageFired = false;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -720,8 +751,27 @@ async function streamOpenWorldResponse(
         // Backend completed an agentic archive search step and is now streaming the final JSON
         fullText = '';
         lastExtracted = '';
+        fieldCompleted = false;
+        earlyImageFired = false;
       } else if (parsed.type === 'text') {
         fullText += parsed.text;
+        // Early image caption detection: the instant "imagePrompt" finishes closing,
+        // launch image generation IN PARALLEL while sceneText is still streaming!
+        if (onEarlyImageCaptionReady && !earlyImageFired) {
+          const imgExtracted = extractStreamingJsonString(fullText, 'imagePrompt');
+          if (imgExtracted && imgExtracted.complete && imgExtracted.value.trim().length > 12) {
+            earlyImageFired = true;
+            const presentEntityIds = extractStreamingJsonStringArray(fullText, 'presentEntityIds') || [];
+            const reuseImage = extractStreamingJsonBoolean(fullText, 'reuseImage') === true;
+            const usePrev = extractStreamingJsonBoolean(fullText, 'usePreviousSceneImage');
+            onEarlyImageCaptionReady({
+              imagePrompt: imgExtracted.value.trim(),
+              presentEntityIds,
+              usePreviousSceneImage: usePrev !== null ? usePrev : true,
+              reuseImage,
+            });
+          }
+        }
         if (extractField) {
           const extracted = extractStreamingJsonString(fullText, extractField);
           if (extracted) {
@@ -865,7 +915,154 @@ export function generateOpenWorldScene(
         }
       }
 
-      // ── Step 2: Stream AI response ───────────────────────────────
+      // ── Shared Scene Image Launcher (supports BOTH early mid-stream launch AND post-portrait Step 5) ──
+      let earlyImageLaunched = false;
+      let earlyImageReadyUrl: string | null = null;
+      let sceneCompleted = false;
+
+      const launchSceneImageGeneration = async (
+        promptText: string,
+        presentIds: string[],
+        usePrevSceneFlag: boolean | undefined,
+        newlyGeneratedRefs: Map<string, string>,
+        isEarlyParallel: boolean
+      ) => {
+        const MAX_SCENE_REFS = 5;
+        const primaryPortraitRefs: Array<{ src: string; label: string }> = [];
+        const secondaryStyleRefs: Array<{ src: string; label: string }> = [];
+        const seenIds = new Set<string>();
+
+        const addEntityRefs = (eid: string) => {
+          if (seenIds.has(eid)) return;
+          seenIds.add(eid);
+          const entity = project.entities?.find(e => e.id === eid);
+          if (!entity || entity.category === 'concept') return;
+          const catLabel = entity.category === 'character'
+            ? (entity.isPlayerCharacter ? 'Player Character' : 'Character')
+            : entity.category === 'location'
+              ? 'Location'
+              : 'Object';
+          const name = entity.name || eid;
+
+          if (newlyGeneratedRefs.has(eid)) {
+            primaryPortraitRefs.push({
+              src: newlyGeneratedRefs.get(eid)!,
+              label: `${catLabel} Portrait Reference: ${name}`,
+            });
+          } else if (entity.referenceImage) {
+            primaryPortraitRefs.push({
+              src: entity.referenceImage,
+              label: `${catLabel} Portrait Reference: ${name}`,
+            });
+          }
+          if (entity.styleSheetImage) {
+            secondaryStyleRefs.push({
+              src: entity.styleSheetImage,
+              label: `${catLabel} Style Sheet / Full-Body Turnaround: ${name}`,
+            });
+          }
+        };
+
+        for (const eid of presentIds) addEntityRefs(eid);
+
+        const currentNode = project.nodes.find(n => n.id === session.currentNodeId);
+        const nodeData = currentNode?.data as Record<string, unknown> | undefined;
+        if (primaryPortraitRefs.length < 3 && usePrevSceneFlag !== false) {
+          const currentLinkedIds = [
+            ...((nodeData?.linkedCharacters as string[]) || []),
+            ...((nodeData?.linkedLocations as string[]) || []),
+            ...((nodeData?.linkedObjects as string[]) || []),
+          ];
+          for (const eid of currentLinkedIds) addEntityRefs(eid);
+        }
+
+        const rawLabeledRefs = [...primaryPortraitRefs, ...secondaryStyleRefs].slice(0, MAX_SCENE_REFS);
+
+        const resolveToRefPayload = async (
+          img: string,
+          label: string
+        ): Promise<LabeledReferenceImage | null> => {
+          if (!img) return null;
+          if (img.startsWith('asset:')) return { assetId: img.slice(6), label };
+          if (isVaultUrl(img)) {
+            const aid = vaultAssetIdFromUrl(img);
+            if (aid) return { assetId: aid, label };
+            const dataUrl = await vaultGetDataUrl(aid);
+            return dataUrl ? { dataUrl: await compactDataUrlOnClient(dataUrl, 768), label } : null;
+          }
+          if (img.startsWith('data:image/')) {
+            return { dataUrl: await compactDataUrlOnClient(img, 768), label };
+          }
+          if (img.startsWith('blob:')) {
+            let base64 = await blobUrlToBase64(img);
+            if (!base64) {
+              await new Promise(r => setTimeout(r, 100));
+              base64 = await blobUrlToBase64(img);
+            }
+            return base64 ? { dataUrl: await compactDataUrlOnClient(base64, 768), label } : null;
+          }
+          return null;
+        };
+
+        const isDreamRoomStart = currentSceneImage?.includes('dreamroom');
+        const shouldSendPrev = usePrevSceneFlag === true && !!currentSceneImage && !isDreamRoomStart;
+        const rawNodeBg = typeof nodeData?.backgroundImage === 'string' ? nodeData.backgroundImage : '';
+        let prevSceneAssetId: string | null = null;
+        if (shouldSendPrev) {
+          if (rawNodeBg.startsWith('asset:')) {
+            prevSceneAssetId = rawNodeBg.slice(6);
+          } else if (currentSceneImage && isVaultUrl(currentSceneImage)) {
+            prevSceneAssetId = vaultAssetIdFromUrl(currentSceneImage) || null;
+          }
+        }
+
+        const [resolvedRefs, prevSceneRef] = await Promise.all([
+          Promise.all(rawLabeledRefs.map((item) => resolveToRefPayload(item.src, item.label))),
+          shouldSendPrev && !prevSceneAssetId && currentSceneImage
+            ? resolveToRefPayload(currentSceneImage, 'Previous Scene')
+            : Promise.resolve(null),
+        ]);
+
+        const refImages: LabeledReferenceImage[] = resolvedRefs.filter(
+          (r): r is LabeledReferenceImage => r !== null
+        );
+        const prevSceneBase64 = prevSceneRef?.dataUrl || null;
+        if (prevSceneRef?.assetId && !prevSceneAssetId) {
+          prevSceneAssetId = prevSceneRef.assetId;
+        }
+
+        const imgStart = Date.now();
+        try {
+          const url = await generateImage(promptText, onStatus, refImages, prevSceneBase64, prevSceneAssetId);
+          const imgMs = Date.now() - imgStart;
+          if (url) {
+            const totalMs = Date.now() - pipelineStart;
+            if (isEarlyParallel && !sceneCompleted) {
+              // Finished BEFORE text even finished streaming — stash so onComplete displays it instantly!
+              earlyImageReadyUrl = url;
+              onStatus({
+                phase: 'generating_image',
+                detail: `Image pre-generated early (${(imgMs / 1000).toFixed(1)}s) while text streams!`,
+              });
+              console.log(`[OpenWorld] Early parallel image finished BEFORE sceneText (${(imgMs / 1000).toFixed(1)}s)!`);
+            } else if (onImageReady) {
+              onStatus({
+                phase: 'ready',
+                detail: `Scene complete (image: ${(imgMs / 1000).toFixed(1)}s, total: ${(totalMs / 1000).toFixed(1)}s)`,
+              });
+              console.log(`[OpenWorld] Scene image ready in ${(imgMs / 1000).toFixed(1)}s (early=${isEarlyParallel})`);
+              onImageReady(url);
+            }
+          } else {
+            console.log(`[OpenWorld] Scene image generation returned null after ${(imgMs / 1000).toFixed(1)}s`);
+          }
+        } catch (err) {
+          const imgMs = Date.now() - imgStart;
+          console.warn(`[OpenWorld] Scene image gen failed after ${(imgMs / 1000).toFixed(1)}s:`, err);
+        }
+      };
+
+      // ── Step 2: Stream AI response (with early imagePrompt & live sceneText extraction!) ──
       const writerModel = writerSettings.model || 'unknown';
       const textStart = Date.now();
       onStatus({ phase: 'generating_text', detail: `Writing the next scene (${writerModel})...` });
@@ -886,7 +1083,36 @@ export function generateOpenWorldScene(
             userUploadedImages || [],
             'sceneText',
             onSceneTextComplete,
-            context.storyArchive
+            context.storyArchive,
+            // Early streaming image caption handler: launches image gen IMMEDIATELY
+            // in parallel while sceneText is still being written!
+            (earlyPayload) => {
+              if (earlyImageLaunched || earlyPayload.reuseImage) return;
+              const isDreamRoom = currentSceneImage?.includes('dreamroom');
+              if (isDreamRoom) return; // Dream Room creates new entities first — let Step 4.5 build portraits!
+              const missingRef = earlyPayload.presentEntityIds.some((eid) => {
+                const ent = project.entities?.find((e) => e.id === eid);
+                return ent && ent.category !== 'concept' && !(ent.referenceImage && ent.referenceImage.trim());
+              });
+              if (missingRef) {
+                console.log('[OpenWorld] Early image deferred — an entity in presentEntityIds still needs a portrait first');
+                return;
+              }
+              earlyImageLaunched = true;
+              const sinceStart = ((Date.now() - pipelineStart) / 1000).toFixed(1);
+              console.log(`[OpenWorld] Early image caption captured at ${sinceStart}s — launching parallel image generation!`);
+              onStatus({
+                phase: 'generating_image',
+                detail: `Caption ready (${sinceStart}s) — generating image in parallel...`,
+              });
+              launchSceneImageGeneration(
+                earlyPayload.imagePrompt,
+                earlyPayload.presentEntityIds,
+                earlyPayload.usePreviousSceneImage,
+                new Map(),
+                true
+              );
+            }
           );
           streamError = null;
           break; // Success
@@ -980,20 +1206,28 @@ export function generateOpenWorldScene(
         console.log(`[OpenWorld] Present entities: ${metadata.presentEntityIds.join(', ')}`);
       }
 
-      // Deliver text result IMMEDIATELY — don't wait for image or music.
+      // Deliver text result IMMEDIATELY — if early parallel image already finished, attach it right away!
       const textReadyMs = Date.now() - pipelineStart;
+      sceneCompleted = true;
+      const immediateImageUrl = shouldReuseImage
+        ? currentSceneImage
+        : (earlyImageReadyUrl || undefined);
       onStatus({
         phase: 'ready',
         detail: shouldReuseImage
           ? `Scene ready (reusing image, ${(textReadyMs / 1000).toFixed(1)}s)`
-          : `Scene text ready (${(textReadyMs / 1000).toFixed(1)}s) — generating image...`,
+          : earlyImageReadyUrl
+            ? `Scene + image ready together (${(textReadyMs / 1000).toFixed(1)}s)!`
+            : earlyImageLaunched
+              ? `Scene text ready (${(textReadyMs / 1000).toFixed(1)}s) — finishing parallel image...`
+              : `Scene text ready (${(textReadyMs / 1000).toFixed(1)}s) — generating image...`,
       });
 
       onComplete({
         sceneText,
         speakerName: metadata.speakerName || 'Narrator',
         choices,
-        imageDataUrl: shouldReuseImage ? currentSceneImage : undefined,
+        imageDataUrl: immediateImageUrl,
         imagePrompt,
         usePreviousSceneImage: metadata.usePreviousSceneImage,
         variableChanges: metadata.variableChanges,
@@ -1194,151 +1428,15 @@ export function generateOpenWorldScene(
         }
       }
 
-      // ── Step 5: Generate right-screen scene image with character portraits,
-      //            style sheets & optional previous scene — ZERO 15MB mobile uploads!
-      //            Uses lightweight server-side `assetId` refs whenever available and
-      //            compacts any client-only blob/dataUrl refs down to ~45KB JPEG. ──
-      if (!shouldReuseImage && imagePrompt) {
-        const MAX_SCENE_REFS = 5;
-        const primaryPortraitRefs: Array<{ src: string; label: string }> = [];
-        const secondaryStyleRefs: Array<{ src: string; label: string }> = [];
-        const seenIds = new Set<string>();
-
-        const addEntityRefs = (eid: string) => {
-          if (seenIds.has(eid)) return;
-          seenIds.add(eid);
-          const entity = project.entities?.find(e => e.id === eid);
-          if (!entity || entity.category === 'concept') return;
-          const catLabel = entity.category === 'character'
-            ? (entity.isPlayerCharacter ? 'Player Character' : 'Character')
-            : entity.category === 'location'
-              ? 'Location'
-              : 'Object';
-          const name = entity.name || eid;
-
-          // 1) Portrait / main reference image (highest priority)
-          if (newlyGeneratedRefImages.has(eid)) {
-            primaryPortraitRefs.push({
-              src: newlyGeneratedRefImages.get(eid)!,
-              label: `${catLabel} Portrait Reference: ${name}`,
-            });
-          } else if (entity.referenceImage) {
-            primaryPortraitRefs.push({
-              src: entity.referenceImage,
-              label: `${catLabel} Portrait Reference: ${name}`,
-            });
-          }
-
-          // 2) Character Style Sheet (secondary — included when ref budget permits!)
-          if (entity.styleSheetImage) {
-            secondaryStyleRefs.push({
-              src: entity.styleSheetImage,
-              label: `${catLabel} Style Sheet / Full-Body Turnaround: ${name}`,
-            });
-          }
-        };
-
-        // Prioritize the NEW scene's presentEntityIds first
-        if (metadata.presentEntityIds) {
-          for (const eid of metadata.presentEntityIds) addEntityRefs(eid);
-        }
-
-        // Only pull current scene's linked entities if presentEntityIds was sparse (<3)
-        const currentNode = project.nodes.find(n => n.id === session.currentNodeId);
-        const nodeData = currentNode?.data as Record<string, unknown> | undefined;
-        if (primaryPortraitRefs.length < 3 && metadata.usePreviousSceneImage !== false) {
-          const currentLinkedIds = [
-            ...((nodeData?.linkedCharacters as string[]) || []),
-            ...((nodeData?.linkedLocations as string[]) || []),
-            ...((nodeData?.linkedObjects as string[]) || []),
-          ];
-          for (const eid of currentLinkedIds) addEntityRefs(eid);
-        }
-
-        // Combine portraits first + remaining slots for style sheets (strictly capped at MAX_SCENE_REFS = 5)
-        const rawLabeledRefs = [...primaryPortraitRefs, ...secondaryStyleRefs].slice(0, MAX_SCENE_REFS);
-
-        const resolveToRefPayload = async (
-          img: string,
-          label: string
-        ): Promise<LabeledReferenceImage | null> => {
-          if (!img) return null;
-          // FAST PATH (ZERO mobile upload!): pass server-stored asset ID directly!
-          if (img.startsWith('asset:')) {
-            return { assetId: img.slice(6), label };
-          }
-          if (isVaultUrl(img)) {
-            const aid = vaultAssetIdFromUrl(img);
-            if (aid) return { assetId: aid, label };
-            const dataUrl = await vaultGetDataUrl(aid);
-            return dataUrl ? { dataUrl: await compactDataUrlOnClient(dataUrl, 768), label } : null;
-          }
-          if (img.startsWith('data:image/')) {
-            return { dataUrl: await compactDataUrlOnClient(img, 768), label };
-          }
-          if (img.startsWith('blob:')) {
-            let base64 = await blobUrlToBase64(img);
-            if (!base64) {
-              await new Promise(r => setTimeout(r, 100));
-              base64 = await blobUrlToBase64(img);
-            }
-            return base64 ? { dataUrl: await compactDataUrlOnClient(base64, 768), label } : null;
-          }
-          return null;
-        };
-
-        // Check if previous scene image is already stored on server (`asset:<id>` or vault URL)
-        const isDreamRoomStart = currentSceneImage?.includes('dreamroom');
-        const shouldSendPrev = metadata.usePreviousSceneImage === true && !!currentSceneImage && !isDreamRoomStart;
-        const rawNodeBg = typeof nodeData?.backgroundImage === 'string' ? nodeData.backgroundImage : '';
-        let prevSceneAssetId: string | null = null;
-        if (shouldSendPrev) {
-          if (rawNodeBg.startsWith('asset:')) {
-            prevSceneAssetId = rawNodeBg.slice(6);
-          } else if (currentSceneImage && isVaultUrl(currentSceneImage)) {
-            prevSceneAssetId = vaultAssetIdFromUrl(currentSceneImage) || null;
-          }
-        }
-
-        // Resolve ALL refs + optional client-only prev scene in PARALLEL
-        const [resolvedRefs, prevSceneRef] = await Promise.all([
-          Promise.all(
-            rawLabeledRefs.map((item) => resolveToRefPayload(item.src, item.label))
-          ),
-          shouldSendPrev && !prevSceneAssetId && currentSceneImage
-            ? resolveToRefPayload(currentSceneImage, 'Previous Scene')
-            : Promise.resolve(null),
-        ]);
-
-        const refImages: LabeledReferenceImage[] = resolvedRefs.filter(
-          (r): r is LabeledReferenceImage => r !== null
+      // ── Step 5: Generate right-screen scene image (skipped if already launched early in parallel!) ──
+      if (!shouldReuseImage && imagePrompt && !earlyImageLaunched) {
+        launchSceneImageGeneration(
+          imagePrompt,
+          metadata.presentEntityIds || [],
+          metadata.usePreviousSceneImage,
+          newlyGeneratedRefImages,
+          false
         );
-        const prevSceneBase64 = prevSceneRef?.dataUrl || null;
-        if (prevSceneRef?.assetId && !prevSceneAssetId) {
-          prevSceneAssetId = prevSceneRef.assetId;
-        }
-        if (prevSceneAssetId || prevSceneBase64) {
-          console.log(`[OpenWorld] Including previous scene reference (${prevSceneAssetId ? 'zero-upload assetId' : 'compacted JPEG'}) for location continuity`);
-        }
-
-        const imgStart = Date.now();
-        generateImage(imagePrompt, onStatus, refImages, prevSceneBase64, prevSceneAssetId).then((url) => {
-          const imgMs = Date.now() - imgStart;
-          if (url && onImageReady) {
-            const totalMs = Date.now() - pipelineStart;
-            onStatus({
-              phase: 'ready',
-              detail: `Scene complete (image: ${(imgMs / 1000).toFixed(1)}s, total: ${(totalMs / 1000).toFixed(1)}s)`,
-            });
-            console.log(`[OpenWorld] Step 5: Scene image generated in ${(imgMs / 1000).toFixed(1)}s`);
-            onImageReady(url);
-          } else {
-            console.log(`[OpenWorld] Step 5: Scene image generation failed after ${(imgMs / 1000).toFixed(1)}s`);
-          }
-        }).catch((err) => {
-          const imgMs = Date.now() - imgStart;
-          console.warn(`[OpenWorld] Background image gen failed after ${(imgMs / 1000).toFixed(1)}s:`, err);
-        });
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') return;

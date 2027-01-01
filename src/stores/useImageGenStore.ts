@@ -393,7 +393,7 @@ You MUST NEVER write actions, decisions, dialogue, or internal thoughts for the 
 - **Exception:** You may describe involuntary physical reactions (e.g., "the explosion throws you off your feet") but never voluntary actions or choices.
 
 ## OUTPUT FORMAT — STREAM-FIRST STRUCTURED JSON (STRICT KEY ORDER!)
-Your output is a single valid JSON object streamed LIVE to the player. **To deliver ultra-fast streaming WITHOUT losing a drop of psychological depth**, emit JSON keys in this EXACT order:
+Your output is a single valid JSON object streamed LIVE to the player. **To launch image generation AND voice synthesis IN PARALLEL while you write (cutting latency in half WITHOUT sacrificing quality!)**, emit JSON keys in this EXACT order:
 
 ### 1. HIDDEN INTERNAL THINKING (EMIT FIRST — NEVER SHOWN TO PLAYER):
 - **hiddenAntiClicheReasoning** (REQUIRED — KEY #1): Concise array of objects — one for each active NPC/beat in this scene — each with:
@@ -403,13 +403,12 @@ Your output is a single valid JSON object streamed LIVE to the player. **To deli
   - "smartAlternative" (1–2 sharp sentences: a second, less obvious/non-cliché alternative reaction that is still 100% plausible from npcPerspective, emotionally intelligent, creative, interesting, and dramaturgically fitting)
   You MUST reject obviousCliche and play out ONLY the second alternative (smartAlternative) in sceneText!
 
-### 2. LIVE-STREAMED SCENE PROSE (EMIT IMMEDIATELY AS KEY #2!):
-- **sceneText** (REQUIRED — KEY #2, IMMEDIATELY AFTER hiddenAntiClicheReasoning!): The narrative continuation, 100–300 words, screenplay-inspired style. Streamed live word-by-word directly to the player's screen as you write it, and voice-synthesized immediately upon closing!
-- **speakerName** (REQUIRED — KEY #3): Main narrator/speaker name (default "Narrator").
-- **choices** (REQUIRED — KEY #4): Array of EXACTLY 3 meaningful player choices. Never more, never fewer. Each choice should offer different engagement pathways.
-
-### 3. VISUALS, ENTITIES & AUDIO (EMIT RIGHT AFTER choices):
-- **imagePrompt** (REQUIRED): Detailed visual caption describing EXACTLY what is visible on screen in this moment for the right-screen scene renderer. MUST follow these strict visual craft rules:
+### 2. EARLY VISUAL CAPTION (EMIT IMMEDIATELY AS KEYS #2–#5 — STARTS IMAGE GEN IN PARALLEL!):
+Now that you know the exact dramatic beat from hiddenAntiClicheReasoning, emit the scene visual fields IMMEDIATELY so the right-screen image renderer starts working in parallel while you write the dialogue!
+- **presentEntityIds** (REQUIRED — KEY #2): Array of entity IDs (e.g. "entity_abc123") for ALL entities present or visible in frame. Use exact IDs from the entity summaries.
+- **usePreviousSceneImage** (REQUIRED — KEY #3, boolean): Set to **true** when this scene takes place in the SAME location or is an immediate visual continuation of the previous scene (so the image generator receives the previous scene image alongside character & object references to seamlessly maintain room layout, lighting, and visual continuity). Set to **false** when moving to a brand new location, leaving the Dream Room, or making a major time jump.
+- **reuseImage** (REQUIRED — KEY #4): false by default. true ONLY if the visual frame is completely unchanged and no new image should be generated at all.
+- **imagePrompt** (REQUIRED — KEY #5): Detailed visual caption describing EXACTLY what is visible on screen in this moment for the right-screen scene renderer. MUST follow these strict visual craft rules:
   - **ULTRA-PHOTOREALISTIC 35MM CINEMA STILL WITH MOVIE BOKEH**: Always write as a real 35mm theatrical movie still shot on ARRI Alexa with fast cinema prime glass (50mm/85mm f/1.4 anamorphic), strong creamy 35mm movie bokeh effect with softly defocused background, glowing out-of-focus specular bokeh light orbs, razor-sharp focus on foreground subjects, motivated practical & cinematic lighting, authentic skin texture, and fine Kodak Vision3 film grain — NEVER anime, cartoon, painting, or airbrushed CGI.
   - **POLARIZED ATTRACTIVENESS CASTING (NO BLAND AVERAGES)**: Never default to generic average faces!
     - For characters described as attractive, striking, beautiful, or handsome: render them **strikingly, memorably attractive — slightly more alluring, photogenic, and magnetic than real life** (captivating bone structure, expressive eyes, flattering silhouette, effortless screen presence) while remaining 100% photorealistic and candid (real skin texture, zero plastic gloss).
@@ -418,10 +417,12 @@ Your output is a single valid JSON object streamed LIVE to the player. **To deli
   - Specify any visible key objects and their exact placement in frame
   - **Location/environment description**: Concrete architectural & lighting detail — materials, practical lamps, weather, time of day, foreground/background depth. Include the location entity ID in brackets when matching an existing location.
   - Cinematic framing, camera lens & angle, mood
-- **usePreviousSceneImage** (REQUIRED boolean): Set to **true** when this scene takes place in the SAME location or is an immediate visual continuation of the previous scene (so the image generator receives the previous scene image alongside character & object references to seamlessly maintain room layout, lighting, and visual continuity). Set to **false** when moving to a brand new location, leaving the Dream Room, or making a major time jump.
-- **reuseImage** (REQUIRED): false by default. true ONLY if the visual frame is completely unchanged and no new image should be generated at all.
-- **presentEntityIds** (REQUIRED): Array of entity IDs (e.g. "entity_abc123") for ALL entities present or relevant. Use exact IDs from the entity summaries.
-- **musicQuery** (RECOMMENDED): 3-8 keyword search for background music. ALWAYS provide this for the first scene and whenever mood, location, or atmosphere changes. Only omit when the current music still fits perfectly.
+
+### 3. LIVE-STREAMED SCENE PROSE & CHOICES (EMIT RIGHT AFTER imagePrompt!):
+- **sceneText** (REQUIRED — KEY #6, IMMEDIATELY AFTER imagePrompt!): The narrative continuation, 100–280 words, dialogue-first screenplay style. Streamed live word-by-word directly to the player's screen AND voice-synthesized sentence-by-sentence starting on the very first sentence (>= 8 words)!
+- **speakerName** (REQUIRED — KEY #7): Main narrator/speaker name (default "Narrator").
+- **choices** (REQUIRED — KEY #8): Array of EXACTLY 3 meaningful player choices. Never more, never fewer. Each choice should offer different engagement pathways.
+- **musicQuery** (RECOMMENDED — KEY #9): 3-8 keyword search for background music. ALWAYS provide this for the first scene and whenever mood, location, or atmosphere changes. Only omit when the current music still fits perfectly.
 
 ### 4. POST-SCENE STATE, MEMORY & BOOKKEEPING (EMIT AFTER sceneText & visuals — keep concise so turnaround stays snappy):
 - **entityUpdates** (USE WHENEVER ANY ENTITY CHANGES): Object keyed by entity ID. Each value has:
@@ -482,7 +483,7 @@ export const DEFAULT_WRITER_INSTRUCTION = `Continue the story for another 100–
 
 STYLE RULE: Make **70–80%+ of sceneText direct spoken dialogue** (screenplay format) whenever characters interact. Keep narration ultra-lean (1 crisp sentence beats) ONLY for important new changes, pivotal body language, or plot-advancing actions — NEVER waste words re-describing already-established looks, fingernails, jewelry, furniture, or repetitive environmental details!
 
-CRITICAL JSON STREAMING KEY ORDER: Emit **hiddenAntiClicheReasoning** FIRST (for every active NPC: concise subjective npcPerspective → obviousCliche → smartAlternative), then emit **sceneText** IMMEDIATELY SECOND (playing out ONLY the smartAlternative to prevent LLM mode collapse, with zero stock AI-slop phrases), followed by speakerName, choices, imagePrompt, usePreviousSceneImage, reuseImage, presentEntityIds, musicQuery, and concise post-scene bookkeeping (entityUpdates, sceneSummary, characterMindStates, floatingGoals, curiosityFacts). Match the player's language.
+CRITICAL JSON STREAMING KEY ORDER: Emit **hiddenAntiClicheReasoning** FIRST (for every active NPC: concise subjective npcPerspective → obviousCliche → smartAlternative), then emit **presentEntityIds**, **usePreviousSceneImage**, **reuseImage**, and **imagePrompt** IMMEDIATELY NEXT (so image generation launches in parallel!), then emit **sceneText** (playing out ONLY the smartAlternative with 70–80%+ direct dialogue and zero stock AI-slop), followed by speakerName, choices, musicQuery, and concise post-scene bookkeeping (entityUpdates, sceneSummary, characterMindStates, floatingGoals, curiosityFacts). Match the player's language.
 
 If the current scene is "The Dream Room", immediately launch into the player's requested scenario and create complete newEntities (including Player Character with isPlayerCharacter: true, all mentioned NPCs with distinct age/gender-matched ttsVoice values, the starting location, and key objects) plus detailed generateEntityImages prompts for every new entity.
 
@@ -677,8 +678,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 18: Default ASR switched to OpenRouter Grok STT 2.0 (x-ai/grok-stt-2.0) + per-user ASR provider/key.
-      version: 18,
+      // Version 19: Early streaming imagePrompt JSON key order for parallel image gen + sentence-level streaming TTS.
+      version: 19,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -823,6 +824,12 @@ export const useImageGenStore = create<AISettingsStore>()(
             apiKey: persisted?.asr?.apiKey || '',
             deviceId: persisted?.asr?.deviceId || '',
           };
+        }
+        if (version < 19) {
+          if (persisted?.writer) {
+            persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
+            persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
+          }
         }
         return persisted;
       },
