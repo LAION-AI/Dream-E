@@ -16,7 +16,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { Volume2, VolumeX, Loader2 } from 'lucide-react';
+import { Volume2, VolumeX, Loader2, Pencil, RotateCcw, Check, X } from 'lucide-react';
 
 /**
  * Render inline Markdown (**bold**, *italic*, ***bold italic***, _italic_)
@@ -68,12 +68,34 @@ function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[
 }
 
 /**
+ * Extract the raw player prompt text from a Quick Mode callout line
+ * (e.g. `> **You:** Hello there` → `Hello there`).
+ */
+function extractQuickPromptText(trimmedLine: string): string | null {
+  const m = trimmedLine.match(/^>\s*\*\*You:\*\*\s*(.*)$/i);
+  return m ? m[1].trim() : null;
+}
+
+/**
  * Render screenplay-styled story prose with rich bold/italic formatting,
  * distinct character speaker headers, parenthetical delivery notes, and
- * Quick Mode player prompt callouts (`> **You:** ...`).
+ * Quick Mode player prompt callouts (`> **You:** ...`) with inline Edit & Regenerate!
  */
-function renderFormattedStoryText(rawText: string): React.ReactNode {
+function renderFormattedStoryText(
+  rawText: string,
+  quickEditCtx?: {
+    editingTurnIdx: number | null;
+    editDraft: string;
+    onStartEdit: (turnIdx: number, originalPrompt: string) => void;
+    onChangeDraft: (val: string) => void;
+    onCancelEdit: () => void;
+    onCommitEdit: (turnIdx: number, newPrompt: string) => void;
+    onRegenerateSame: (turnIdx: number, originalPrompt: string) => void;
+    disabled?: boolean;
+  }
+): React.ReactNode {
   const lines = rawText.split(/\r?\n/);
+  let quickTurnCounter = 0;
 
   return lines.map((line, idx) => {
     const trimmed = line.trim();
@@ -87,6 +109,108 @@ function renderFormattedStoryText(rawText: string): React.ReactNode {
     // Quick-mode player exchange callout (`> ...`)
     if (trimmed.startsWith('>')) {
       const content = trimmed.replace(/^>\s*/, '');
+      const quickPrompt = extractQuickPromptText(trimmed);
+
+      if (quickPrompt !== null && quickEditCtx) {
+        const turnIdx = quickTurnCounter++;
+        const isEditingThis = quickEditCtx.editingTurnIdx === turnIdx;
+
+        if (isEditingThis) {
+          return (
+            <div
+              key={`qt_edit_${idx}`}
+              onClick={(e) => e.stopPropagation()}
+              className="my-2 p-2.5 rounded-xl bg-amber-950/70 border border-amber-400/60 space-y-2 shadow-lg"
+            >
+              <div className="flex items-center justify-between text-[11px] text-amber-200/80 font-medium">
+                <span>Edit Quick Mode message &amp; regenerate from here</span>
+                <button
+                  type="button"
+                  onClick={quickEditCtx.onCancelEdit}
+                  className="p-0.5 rounded hover:bg-white/10 text-amber-200/70 hover:text-white"
+                  title="Cancel"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <textarea
+                value={quickEditCtx.editDraft}
+                onChange={(e) => quickEditCtx.onChangeDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    const cleaned = quickEditCtx.editDraft.trim();
+                    if (cleaned) quickEditCtx.onCommitEdit(turnIdx, cleaned);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    quickEditCtx.onCancelEdit();
+                  }
+                }}
+                rows={2}
+                autoFocus
+                className="w-full rounded-lg bg-black/50 border border-amber-400/40 px-2.5 py-2 text-sm text-white placeholder-white/40 focus:outline-none focus:border-amber-300 resize-y"
+                placeholder="Correct your message..."
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={quickEditCtx.onCancelEdit}
+                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white/75"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!quickEditCtx.editDraft.trim() || quickEditCtx.disabled}
+                  onClick={() => {
+                    const cleaned = quickEditCtx.editDraft.trim();
+                    if (cleaned) quickEditCtx.onCommitEdit(turnIdx, cleaned);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-xs font-semibold text-white shadow"
+                >
+                  <Check size={13} />
+                  <span>Save &amp; Regenerate</span>
+                </button>
+              </div>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            key={`qt_${idx}`}
+            className="my-2 px-3 py-2 rounded-xl bg-amber-500/10 border-l-2 border-amber-400/70 text-amber-100/95 text-sm sm:text-base flex items-start justify-between gap-2 group"
+          >
+            <div className="flex-1 min-w-0">
+              {renderInlineMarkdown(content, `qt_${idx}`)}
+            </div>
+            {!quickEditCtx.disabled && (
+              <div
+                className="flex items-center gap-1 flex-shrink-0 mt-0.5"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={() => quickEditCtx.onStartEdit(turnIdx, quickPrompt)}
+                  className="p-1.5 rounded-lg bg-black/35 hover:bg-amber-500/30 border border-amber-400/25 text-amber-200/80 hover:text-white transition-colors"
+                  title="Edit message & regenerate reply from here"
+                >
+                  <Pencil size={13} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => quickEditCtx.onRegenerateSame(turnIdx, quickPrompt)}
+                  className="p-1.5 rounded-lg bg-black/35 hover:bg-amber-500/30 border border-amber-400/25 text-amber-200/80 hover:text-white transition-colors"
+                  title="Regenerate reply for this message"
+                >
+                  <RotateCcw size={13} />
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      }
+
       return (
         <div
           key={`qt_${idx}`}
@@ -160,6 +284,10 @@ interface DialogBoxProps {
   onTextChange?: (newText: string) => void; // Called on every edit
   ttsState?: TTSState;         // Current TTS playback state
   onToggleTTS?: () => void;    // Called when user clicks the speaker icon
+  /** Called when the player edits or regenerates an in-scene Quick Mode prompt (`> **You:** ...`) */
+  onEditQuickMessage?: (turnIndex: number, newMessage: string) => void;
+  /** Disables inline Quick Mode edit/regenerate buttons while AI is generating */
+  quickBusy?: boolean;
 }
 
 /**
@@ -176,10 +304,14 @@ export default function DialogBox({
   onTextChange,
   ttsState = 'idle',
   onToggleTTS,
+  onEditQuickMessage,
+  quickBusy = false,
 }: DialogBoxProps) {
   // Displayed text state
   const [displayedText, setDisplayedText] = useState('');
   const [isComplete, setIsComplete] = useState(false);
+  const [editingQuickTurnIdx, setEditingQuickTurnIdx] = useState<number | null>(null);
+  const [quickEditDraft, setQuickEditDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const touchStartYRef = useRef<number | null>(null);
@@ -252,9 +384,42 @@ export default function DialogBox({
     };
   }, [text, textSpeed]);
 
+  // Close inline quick-turn editor if text resets or generation starts
+  useEffect(() => {
+    if (quickBusy) setEditingQuickTurnIdx(null);
+  }, [quickBusy]);
+
   const formattedContent = useMemo(
-    () => renderFormattedStoryText(displayedText),
-    [displayedText]
+    () =>
+      renderFormattedStoryText(
+        displayedText,
+        onEditQuickMessage && !editable
+          ? {
+              editingTurnIdx: editingQuickTurnIdx,
+              editDraft: quickEditDraft,
+              disabled: quickBusy,
+              onStartEdit: (turnIdx, originalPrompt) => {
+                setEditingQuickTurnIdx(turnIdx);
+                setQuickEditDraft(originalPrompt);
+              },
+              onChangeDraft: (val) => setQuickEditDraft(val),
+              onCancelEdit: () => {
+                setEditingQuickTurnIdx(null);
+                setQuickEditDraft('');
+              },
+              onCommitEdit: (turnIdx, newPrompt) => {
+                setEditingQuickTurnIdx(null);
+                setQuickEditDraft('');
+                onEditQuickMessage(turnIdx, newPrompt);
+              },
+              onRegenerateSame: (turnIdx, originalPrompt) => {
+                setEditingQuickTurnIdx(null);
+                onEditQuickMessage(turnIdx, originalPrompt);
+              },
+            }
+          : undefined
+      ),
+    [displayedText, onEditQuickMessage, editable, editingQuickTurnIdx, quickEditDraft, quickBusy]
   );
 
   // Auto-scroll to bottom as text grows during typewriter (only in inlineScroll mode,

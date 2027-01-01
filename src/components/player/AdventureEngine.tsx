@@ -2323,17 +2323,40 @@ export default function AdventureEngine() {
   /**
    * QUICK MODE — Fast In-Scene Reply (NO new scene node, NO new image!).
    * Streams the NPC/narrator reply live word-by-word directly inside the current
-   * scene, fires multi-voice Gemini Flash TTS the moment replyText closes, and
-   * persists immediately.
+   * scene, fires sentence-level multi-voice Gemini Flash TTS on the first >= 8-word
+   * sentence, and persists immediately.
+   *
+   * When `priorStoryOverride` is provided (from editing/regenerating an earlier
+   * Quick Mode message), rewinds the scene cleanly to `priorStoryOverride` before
+   * generating so the AI never sees the old misunderstood turn!
    */
-  const handleQuickReply = async (userAction: string) => {
+  const handleQuickReply = async (userAction: string, priorStoryOverride?: string) => {
     if (!project || !session || !currentScene || owGenerating || quickGenerating) return;
     const latestProject = useProjectStore.getState().currentProject || project;
     const targetNodeId = currentScene.nodeId;
-    const baseStoryText = `${currentScene.storyText.trimEnd()}\n\n> **You:** ${userAction.trim()}\n\n`;
+    const originalStorySnapshot = currentScene.storyText;
+    const effectivePriorStory =
+      priorStoryOverride !== undefined ? priorStoryOverride : currentScene.storyText;
+    const singleLinePrompt = userAction.trim().replace(/\s*\r?\n+\s*/g, ' ');
+    const baseStoryText = `${effectivePriorStory.trimEnd()}\n\n> **You:** ${singleLinePrompt}\n\n`;
     let quickTtsStarted = false;
 
     setQuickGenerating(true);
+
+    // When regenerating from an edited Quick Mode turn, pass a project view whose
+    // current node text is cleanly rewound so buildOpenWorldContext never feeds
+    // the old misunderstood reply back to the model!
+    const projectForContext: Project =
+      priorStoryOverride !== undefined
+        ? {
+            ...latestProject,
+            nodes: latestProject.nodes.map((n) =>
+              n.id === targetNodeId && n.type === 'scene'
+                ? { ...n, data: { ...(n.data as any), storyText: effectivePriorStory } }
+                : n
+            ),
+          }
+        : latestProject;
 
     // Show the player's prompt callout immediately while tokens start streaming
     const initialCur = usePlayerStore.getState().currentScene;
@@ -2356,10 +2379,10 @@ export default function AdventureEngine() {
       const pendingStExchange = getPendingStorytellerExchange();
       const quickLiveTts = createLiveStreamingTTS(targetNodeId, { preserveNodeAudio: true });
       const res = await generateQuickReply(
-        latestProject,
+        projectForContext,
         session,
-        currentScene.storyText,
-        userAction,
+        effectivePriorStory,
+        singleLinePrompt,
         undefined,
         {
           // Stream reply tokens live into the current scene + fire sentence-level TTS on first >= 8 words!
@@ -2444,7 +2467,7 @@ export default function AdventureEngine() {
       }
 
       // Continuous auto-save immediately!
-      persistCheckpoint('quick-reply');
+      persistCheckpoint(priorStoryOverride !== undefined ? 'quick-reply-regen' : 'quick-reply');
 
       // Ensure bottom is visible
       setTimeout(() => {
@@ -2468,11 +2491,44 @@ export default function AdventureEngine() {
       // Restore original story text cleanly if quick reply failed before producing anything
       const liveCur = usePlayerStore.getState().currentScene;
       if (liveCur && liveCur.nodeId === targetNodeId && liveCur.storyText.endsWith('...')) {
-        setCurrentScene({ ...liveCur, storyText: currentScene.storyText });
+        setCurrentScene({ ...liveCur, storyText: originalStorySnapshot });
       }
     } finally {
       setQuickGenerating(false);
     }
+  };
+
+  /**
+   * Edit or regenerate a previously submitted Quick Mode prompt inside the
+   * current scene (`> **You:** ...`). Rewinds the scene cleanly to right before
+   * that turn (discarding the old reply and any subsequent quick turns) and
+   * regenerates from the corrected message.
+   */
+  const handleEditQuickMessage = (turnIndex: number, newMessage: string) => {
+    if (!currentScene || owGenerating || quickGenerating) return;
+    const cleaned = newMessage.trim();
+    if (!cleaned) return;
+
+    const lines = currentScene.storyText.split(/\r?\n/);
+    let seen = 0;
+    let targetLineIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^>\s*\*\*You:\*\*/i.test(lines[i].trim())) {
+        if (seen === turnIndex) {
+          targetLineIdx = i;
+          break;
+        }
+        seen++;
+      }
+    }
+    if (targetLineIdx < 0) {
+      console.warn('[QuickMode] Could not locate quick turn index', turnIndex);
+      return;
+    }
+
+    stopTTS();
+    const prefixBeforeTurn = lines.slice(0, targetLineIdx).join('\n').trimEnd();
+    handleQuickReply(cleaned, prefixBeforeTurn);
   };
 
   /**
@@ -4111,6 +4167,8 @@ export default function AdventureEngine() {
                   onTextChange={handleSceneTextEdit}
                   ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
                   onToggleTTS={handleToggleTTS}
+                  onEditQuickMessage={handleEditQuickMessage}
+                  quickBusy={quickGenerating || owGenerating}
                 />
               )}
 
@@ -4356,6 +4414,8 @@ export default function AdventureEngine() {
                 onTextChange={handleSceneTextEdit}
                 ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
                 onToggleTTS={handleToggleTTS}
+                onEditQuickMessage={handleEditQuickMessage}
+                quickBusy={quickGenerating || owGenerating}
               />
             )}
 
@@ -4537,6 +4597,8 @@ export default function AdventureEngine() {
                       onTextChange={handleSceneTextEdit}
                       ttsState={useImageGenStore.getState().tts.enabled ? ttsState : 'disabled'}
                       onToggleTTS={handleToggleTTS}
+                      onEditQuickMessage={handleEditQuickMessage}
+                      quickBusy={quickGenerating || owGenerating}
                     />
                   )}
                 </div>
