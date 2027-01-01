@@ -112,7 +112,7 @@ export interface ASRSettings {
   /** ASR backend provider ('openrouter' | 'gemini') */
   provider: ASRProvider;
 
-  /** Model name for speech-to-text (default: OpenRouter x-ai/grok-stt-2.0) */
+  /** Model name for speech-to-text (default: OpenRouter google/gemini-3.5-transcribe) */
   model: string;
 
   /** Optional user-supplied OpenRouter / Gemini key for ASR (leave blank to use server default) */
@@ -120,6 +120,9 @@ export interface ASRSettings {
 
   /** Selected microphone device ID (empty = system default) */
   deviceId: string;
+
+  /** Software microphone sensitivity / gain boost multiplier (0.5x – 5.0x, default 1.8x) */
+  sensitivity: number;
 }
 
 export interface ASRModelPreset {
@@ -132,32 +135,88 @@ export interface ASRModelPreset {
 
 export const ASR_MODEL_PRESETS: ASRModelPreset[] = [
   {
+    id: 'openrouter:google/gemini-3.5-transcribe',
+    provider: 'openrouter',
+    model: 'google/gemini-3.5-transcribe',
+    label: 'Google Gemini 3.5 Transcribe (OpenRouter)',
+    badge: 'Recommended · High Accuracy ~0.8s',
+  },
+  {
+    id: 'openrouter:elevenlabs/scribe-v3',
+    provider: 'openrouter',
+    model: 'elevenlabs/scribe-v3',
+    label: 'ElevenLabs Scribe v3 (OpenRouter)',
+    badge: 'Ultra Fast ~0.5s · Studio Accuracy',
+  },
+  {
+    id: 'openrouter:mistralai/voxtral-mini-transcribe-3-1',
+    provider: 'openrouter',
+    model: 'mistralai/voxtral-mini-transcribe-3-1',
+    label: 'Mistral Voxtral Mini Transcribe 3.1 (OpenRouter)',
+    badge: 'Ultra Fast ~0.5s · Multilingual',
+  },
+  {
+    id: 'openrouter:openai/gpt-transcribe',
+    provider: 'openrouter',
+    model: 'openai/gpt-transcribe',
+    label: 'OpenAI GPT Transcribe (OpenRouter)',
+    badge: 'Fast ~0.6s · Very Accurate',
+  },
+  {
+    id: 'openrouter:openai/gpt-4o-transcribe',
+    provider: 'openrouter',
+    model: 'openai/gpt-4o-transcribe',
+    label: 'OpenAI GPT-4o Transcribe (OpenRouter)',
+    badge: '~0.8s · High Accuracy',
+  },
+  {
     id: 'openrouter:x-ai/grok-stt-2.0',
     provider: 'openrouter',
     model: 'x-ai/grok-stt-2.0',
     label: 'Grok STT 2.0 (OpenRouter)',
-    badge: 'Default · Ultra Fast ~0.5s',
+    badge: 'Fast ~0.5s',
   },
   {
-    id: 'openrouter:google/gemini-3.1-flash-lite',
+    id: 'openrouter:nvidia/parakeet-tdt-0.6b-v3',
     provider: 'openrouter',
-    model: 'google/gemini-3.1-flash-lite',
-    label: 'Gemini 3.1 Flash Lite (OpenRouter)',
-    badge: 'Fast ~0.8s',
+    model: 'nvidia/parakeet-tdt-0.6b-v3',
+    label: 'NVIDIA Parakeet TDT v3 (OpenRouter)',
+    badge: 'Ultra Fast ~0.5s · Ultra Cheap',
+  },
+  {
+    id: 'openrouter:fish-audio/transcribe-2-pro:free',
+    provider: 'openrouter',
+    model: 'fish-audio/transcribe-2-pro:free',
+    label: 'Fish Audio Transcribe 2 Pro (OpenRouter)',
+    badge: 'Free · ~0.3s',
+  },
+  {
+    id: 'openrouter:openai/whisper-large-v3-turbo',
+    provider: 'openrouter',
+    model: 'openai/whisper-large-v3-turbo',
+    label: 'OpenAI Whisper Large v3 Turbo (OpenRouter)',
+    badge: 'Classic Whisper · Very Cheap',
+  },
+  {
+    id: 'openrouter:deepgram/nova-3',
+    provider: 'openrouter',
+    model: 'deepgram/nova-3',
+    label: 'Deepgram Nova-3 (OpenRouter)',
+    badge: 'High Accuracy',
+  },
+  {
+    id: 'openrouter:google/chirp-3',
+    provider: 'openrouter',
+    model: 'google/chirp-3',
+    label: 'Google Chirp 3 (OpenRouter)',
+    badge: 'Noisy Environments',
   },
   {
     id: 'openrouter:google/gemini-3.5-flash-lite',
     provider: 'openrouter',
     model: 'google/gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite (OpenRouter)',
-    badge: 'Fast ~0.8s',
-  },
-  {
-    id: 'openrouter:openai/gpt-audio-mini',
-    provider: 'openrouter',
-    model: 'openai/gpt-audio-mini',
-    label: 'OpenAI GPT Audio Mini (OpenRouter)',
-    badge: '~0.9s',
+    label: 'Gemini 3.5 Flash Lite Audio (OpenRouter)',
+    badge: 'Multimodal ~0.8s',
   },
   {
     id: 'gemini:gemini-2.5-flash-lite',
@@ -542,9 +601,10 @@ You have direct live editing tools! When — and **ONLY when** — the player ex
 const DEFAULT_ASR: ASRSettings = {
   enabled: true,
   provider: 'openrouter',
-  model: 'x-ai/grok-stt-2.0',
+  model: 'google/gemini-3.5-transcribe',
   apiKey: '',
   deviceId: '',
+  sensitivity: 1.8,
 };
 
 const DEFAULT_WRITER: WriterSettings = {
@@ -678,8 +738,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 19: Early streaming imagePrompt JSON key order for parallel image gen + sentence-level streaming TTS.
-      version: 19,
+      // Version 20: Gemini 3.5 Transcribe + multi-provider OpenRouter ASR presets + mic sensitivity boost.
+      version: 20,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -830,6 +890,19 @@ export const useImageGenStore = create<AISettingsStore>()(
             persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
             persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
           }
+        }
+        if (version < 20) {
+          persisted.asr = {
+            enabled: persisted?.asr?.enabled ?? true,
+            provider: persisted?.asr?.provider || 'openrouter',
+            model:
+              !persisted?.asr?.model || persisted.asr.model === 'x-ai/grok-stt-2.0'
+                ? 'google/gemini-3.5-transcribe'
+                : persisted.asr.model,
+            apiKey: persisted?.asr?.apiKey || '',
+            deviceId: persisted?.asr?.deviceId || '',
+            sensitivity: persisted?.asr?.sensitivity ?? 1.8,
+          };
         }
         return persisted;
       },

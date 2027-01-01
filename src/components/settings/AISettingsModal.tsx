@@ -13,13 +13,14 @@
  * =============================================================================
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Modal } from '../common/Modal';
 import {
   Image,
   MessageSquare,
   Volume2,
   Mic,
+  MicOff,
   CheckCircle,
   XCircle,
   Save,
@@ -30,6 +31,9 @@ import {
   ShieldCheck,
   Music,
   VolumeX,
+  RefreshCw,
+  Play,
+  Square,
 } from 'lucide-react';
 import { authFetch } from '@services/authService';
 import {
@@ -57,6 +61,14 @@ import {
 } from '@/services/syncService';
 import { GEMINI_VOICE_CATALOG, DEFAULT_NARRATOR_VOICE } from '@/utils/geminiVoices';
 import { previewGeminiVoice } from '@/services/ttsService';
+import {
+  listAudioInputDevices,
+  openEnhancedMicStream,
+  transcribeAudioBlob,
+  pickSupportedAudioMime,
+  type AudioInputDeviceInfo,
+  type EnhancedMicHandle,
+} from '@/services/asrService';
 
 interface AntigravityModel {
   id: string;
@@ -110,6 +122,8 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const storeAsrProvider = useImageGenStore((s) => s.asr.provider);
   const storeAsrModel = useImageGenStore((s) => s.asr.model);
   const storeAsrApiKey = useImageGenStore((s) => s.asr.apiKey);
+  const storeAsrDeviceId = useImageGenStore((s) => s.asr.deviceId);
+  const storeAsrSensitivity = useImageGenStore((s) => s.asr.sensitivity);
   const updateImageSettings = useImageGenStore((s) => s.updateSettings);
   const updateWriter = useImageGenStore((s) => s.updateWriter);
   const updateASR = useImageGenStore((s) => s.updateASR);
@@ -124,8 +138,65 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const [ttsVoice, setTtsVoice] = useState(DEFAULT_NARRATOR_VOICE);
   const [previewingVoice, setPreviewingVoice] = useState(false);
   const [asrProvider, setAsrProvider] = useState<string>(storeAsrProvider || 'openrouter');
-  const [asrModel, setAsrModel] = useState<string>(storeAsrModel || 'x-ai/grok-stt-2.0');
+  const [asrModel, setAsrModel] = useState<string>(storeAsrModel || 'google/gemini-3.5-transcribe');
   const [asrApiKeyInput, setAsrApiKeyInput] = useState<string>(storeAsrApiKey || '');
+  const [asrDeviceId, setAsrDeviceId] = useState<string>(storeAsrDeviceId || '');
+  const [asrSensitivity, setAsrSensitivity] = useState<number>(storeAsrSensitivity ?? 1.8);
+  const [micDevices, setMicDevices] = useState<AudioInputDeviceInfo[]>([]);
+  const [loadingMics, setLoadingMics] = useState(false);
+
+  // Live Microphone Monitor & ASR Test state
+  const [micMonitoring, setMicMonitoring] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micPeak, setMicPeak] = useState(0);
+  const [micTestRecording, setMicTestRecording] = useState(false);
+  const [micTestTranscribing, setMicTestTranscribing] = useState(false);
+  const [micTestTranscript, setMicTestTranscript] = useState<string | null>(null);
+  const [micTestMeta, setMicTestMeta] = useState<string | null>(null);
+  const [micTestError, setMicTestError] = useState<string | null>(null);
+  const [micTestAudioUrl, setMicTestAudioUrl] = useState<string | null>(null);
+  const micMonitorRef = useRef<EnhancedMicHandle | null>(null);
+  const micTestRecorderRef = useRef<MediaRecorder | null>(null);
+  const micTestChunksRef = useRef<Blob[]>([]);
+  const micTestPlaybackRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopMicTester = () => {
+    if (micTestRecorderRef.current && micTestRecorderRef.current.state !== 'inactive') {
+      try { micTestRecorderRef.current.stop(); } catch {}
+    }
+    micTestRecorderRef.current = null;
+    micMonitorRef.current?.cleanup();
+    micMonitorRef.current = null;
+    setMicMonitoring(false);
+    setMicTestRecording(false);
+    setMicLevel(0);
+  };
+
+  const refreshMicDevices = async (requestPerm = false) => {
+    setLoadingMics(true);
+    try {
+      const list = await listAudioInputDevices(requestPerm);
+      setMicDevices(list);
+    } finally {
+      setLoadingMics(false);
+    }
+  };
+
+  // Enumerate microphones when modal opens; clean up live mic tester when closed
+  useEffect(() => {
+    if (isOpen) {
+      refreshMicDevices(false);
+    } else {
+      stopMicTester();
+      if (micTestAudioUrl) {
+        URL.revokeObjectURL(micTestAudioUrl);
+        setMicTestAudioUrl(null);
+      }
+    }
+    return () => {
+      stopMicTester();
+    };
+  }, [isOpen]);
   const [defaultImageStyle, setDefaultImageStyle] = useState(storeDefaultImageStyle || DEFAULT_IMAGE_STYLE);
   const [openrouterKeyInput, setOpenrouterKeyInput] = useState('');
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
@@ -179,8 +250,10 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
           setTtsModel(data.ttsModel);
           setTtsVoice(curStore.tts.voice || data.ttsVoice);
           setAsrProvider(curStore.asr.provider || data.asrProvider || 'openrouter');
-          setAsrModel(curStore.asr.model || data.asrModel || 'x-ai/grok-stt-2.0');
+          setAsrModel(curStore.asr.model || data.asrModel || 'google/gemini-3.5-transcribe');
           setAsrApiKeyInput(curStore.asr.apiKey || '');
+          setAsrDeviceId(curStore.asr.deviceId || '');
+          setAsrSensitivity(curStore.asr.sensitivity ?? 1.8);
           setDefaultImageStyle(curStore.defaultImageStyle || data.defaultImageStyle || DEFAULT_IMAGE_STYLE);
         }
         if (!cancelled && meRes.ok) {
@@ -219,6 +292,8 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
         provider: asrProvider as ASRProvider,
         model: asrModel,
         apiKey: asrApiKeyInput.trim(),
+        deviceId: asrDeviceId,
+        sensitivity: asrSensitivity,
       });
       setStoreImageStyle(defaultImageStyle);
 
@@ -797,9 +872,8 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
               </div>
             </section>
 
-            {/* 3. TTS + ASR */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
+            {/* 3. Voice (TTS) */}
+            <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Volume2 size={16} className="text-emerald-400" />
@@ -879,11 +953,16 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                 </div>
               </section>
 
-              <section className="space-y-2.5 bg-editor-bg/60 border border-editor-border rounded-xl p-3.5">
-                <div className="flex items-center justify-between">
+              <section className="space-y-3 bg-amber-950/20 border border-amber-500/35 rounded-xl p-3.5">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Mic size={16} className="text-amber-400" />
-                    <h3 className="text-sm font-semibold text-white">Speech Input (ASR)</h3>
+                    <Mic size={16} className="text-amber-300" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-white">Speech Input (ASR) &amp; Microphone</h3>
+                      <p className="text-[11px] text-gray-400">
+                        Gemini 3.5 Transcribe, ElevenLabs Scribe, Voxtral, GPT Transcribe, Grok STT &amp; live mic test
+                      </p>
+                    </div>
                   </div>
                   <StatusBadge
                     active={!!(asrApiKeyInput.trim() || config?.hasAsrKey)}
@@ -891,8 +970,9 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                   />
                 </div>
 
+                {/* ASR Service Preset */}
                 <div>
-                  <label className="block text-xs text-gray-400 mb-1">Quick ASR Preset</label>
+                  <label className="block text-xs text-gray-300 mb-1">ASR Service / Model</label>
                   <select
                     value={
                       ASR_MODEL_PRESETS.some((p) => p.provider === asrProvider && p.model === asrModel)
@@ -908,7 +988,7 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                         setSaveMsg(`Switched ASR to ${preset.label} (${preset.badge}).`);
                       }
                     }}
-                    className="w-full bg-editor-surface border border-amber-500/40 rounded-lg px-2.5 py-1.5 text-xs text-white font-medium"
+                    className="w-full bg-editor-surface border border-amber-500/45 rounded-lg px-2.5 py-2 text-xs text-white font-medium"
                   >
                     {ASR_MODEL_PRESETS.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -921,41 +1001,321 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                   </select>
                 </div>
 
-                <div>
-                  <label className="block text-xs text-gray-400 mb-1">ASR Provider</label>
-                  <select
-                    value={asrProvider}
-                    onChange={(e) => {
-                      const p = e.target.value as ASRProvider;
-                      const nextModel = p === 'openrouter' ? 'x-ai/grok-stt-2.0' : 'gemini-2.5-flash-lite';
-                      setAsrProvider(p);
-                      setAsrModel(nextModel);
-                      updateASR({ provider: p, model: nextModel });
-                      setSaveMsg(`ASR provider set to ${p} (${nextModel}).`);
-                    }}
-                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
-                  >
-                    <option value="openrouter">OpenRouter (Grok STT 2.0 / Gemini / GPT Audio)</option>
-                    <option value="gemini">Google Gemini API (Direct)</option>
-                  </select>
+                {/* Provider + Custom Model ID */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] text-gray-400 mb-1">ASR Provider</label>
+                    <select
+                      value={asrProvider}
+                      onChange={(e) => {
+                        const p = e.target.value as ASRProvider;
+                        const nextModel = p === 'openrouter' ? 'google/gemini-3.5-transcribe' : 'gemini-2.5-flash-lite';
+                        setAsrProvider(p);
+                        setAsrModel(nextModel);
+                        updateASR({ provider: p, model: nextModel });
+                        setSaveMsg(`ASR provider set to ${p} (${nextModel}).`);
+                      }}
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+                    >
+                      <option value="openrouter">OpenRouter (Gemini Transcribe / Scribe / Voxtral / Grok / Whisper)</option>
+                      <option value="gemini">Google Gemini API (Direct)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-gray-400 mb-1">ASR Model ID</label>
+                    <input
+                      type="text"
+                      value={asrModel}
+                      onChange={(e) => {
+                        setAsrModel(e.target.value);
+                        updateASR({ provider: asrProvider as ASRProvider, model: e.target.value });
+                      }}
+                      placeholder="google/gemini-3.5-transcribe"
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                    />
+                  </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs text-gray-400 mb-1">ASR Model ID</label>
-                  <input
-                    type="text"
-                    value={asrModel}
-                    onChange={(e) => {
-                      setAsrModel(e.target.value);
-                      updateASR({ provider: asrProvider as ASRProvider, model: e.target.value });
-                    }}
-                    placeholder="x-ai/grok-stt-2.0"
-                    className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
-                  />
+                {/* Microphone Device Selector + Sensitivity Boost */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-white/10">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs text-gray-300">Microphone Device</label>
+                      <button
+                        type="button"
+                        onClick={() => refreshMicDevices(true)}
+                        disabled={loadingMics}
+                        className="inline-flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200"
+                        title="Detect & load microphone names"
+                      >
+                        <RefreshCw size={11} className={loadingMics ? 'animate-spin' : ''} />
+                        <span>Refresh Mics</span>
+                      </button>
+                    </div>
+                    <select
+                      value={asrDeviceId}
+                      onChange={(e) => {
+                        const devId = e.target.value;
+                        setAsrDeviceId(devId);
+                        updateASR({ deviceId: devId });
+                        if (micMonitoring) {
+                          stopMicTester();
+                        }
+                        setSaveMsg('Microphone device updated.');
+                      }}
+                      className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
+                    >
+                      <option value="">System Default Microphone</option>
+                      {micDevices.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-gray-300 mb-1">
+                      <span>Mic Sensitivity / Gain Boost</span>
+                      <span className="font-mono text-amber-300 font-semibold">
+                        {Math.round(asrSensitivity * 100)}% ({asrSensitivity.toFixed(1)}×)
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={50}
+                      max={500}
+                      step={10}
+                      value={Math.round(asrSensitivity * 100)}
+                      onChange={(e) => {
+                        const nextGain = Number(e.target.value) / 100;
+                        setAsrSensitivity(nextGain);
+                        updateASR({ sensitivity: nextGain });
+                        micMonitorRef.current?.setSensitivity(nextGain);
+                      }}
+                      className="w-full accent-amber-400"
+                    />
+                    <div className="flex justify-between text-[10px] text-gray-500 mt-0.5">
+                      <span>0.5× (Quiet)</span>
+                      <span>1.8× (Default)</span>
+                      <span>5.0× (Max Boost)</span>
+                    </div>
+                  </div>
                 </div>
 
+                {/* Live Microphone Level Meter & End-to-End ASR Tester */}
+                <div className="p-2.5 rounded-lg bg-black/35 border border-white/10 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-amber-100">
+                      Live Microphone &amp; ASR Test
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setMicTestError(null);
+                          if (micMonitoring && !micTestRecording) {
+                            stopMicTester();
+                            return;
+                          }
+                          stopMicTester();
+                          try {
+                            setMicPeak(0);
+                            const handle = await openEnhancedMicStream({
+                              deviceId: asrDeviceId,
+                              sensitivity: asrSensitivity,
+                              onLevel: (lvl) => {
+                                setMicLevel(lvl);
+                                setMicPeak((prev) => Math.max(prev, lvl));
+                              },
+                            });
+                            micMonitorRef.current = handle;
+                            setMicMonitoring(true);
+                            refreshMicDevices(false);
+                          } catch (err) {
+                            setMicTestError(err instanceof Error ? err.message : 'Could not access microphone.');
+                          }
+                        }}
+                        disabled={micTestRecording || micTestTranscribing}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          micMonitoring && !micTestRecording
+                            ? 'bg-emerald-600/80 border-emerald-400/50 text-white'
+                            : 'bg-white/10 hover:bg-white/15 border-white/15 text-gray-200'
+                        }`}
+                      >
+                        {micMonitoring && !micTestRecording ? <MicOff size={12} /> : <Mic size={12} />}
+                        <span>{micMonitoring && !micTestRecording ? 'Stop Monitor' : 'Monitor Mic'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={micTestTranscribing}
+                        onClick={async () => {
+                          setMicTestError(null);
+                          if (micTestRecording) {
+                            if (micTestRecorderRef.current && micTestRecorderRef.current.state !== 'inactive') {
+                              micTestRecorderRef.current.stop();
+                            }
+                            setMicTestRecording(false);
+                            return;
+                          }
+
+                          stopMicTester();
+                          setMicTestTranscript(null);
+                          setMicTestMeta(null);
+                          setMicPeak(0);
+
+                          try {
+                            const handle = await openEnhancedMicStream({
+                              deviceId: asrDeviceId,
+                              sensitivity: asrSensitivity,
+                              onLevel: (lvl) => {
+                                setMicLevel(lvl);
+                                setMicPeak((prev) => Math.max(prev, lvl));
+                              },
+                            });
+                            micMonitorRef.current = handle;
+                            setMicMonitoring(true);
+                            refreshMicDevices(false);
+
+                            const mimeType = pickSupportedAudioMime();
+                            const recorder = mimeType
+                              ? new MediaRecorder(handle.processedStream, { mimeType })
+                              : new MediaRecorder(handle.processedStream);
+                            micTestRecorderRef.current = recorder;
+                            micTestChunksRef.current = [];
+
+                            recorder.ondataavailable = (ev) => {
+                              if (ev.data && ev.data.size > 0) micTestChunksRef.current.push(ev.data);
+                            };
+
+                            recorder.onstop = async () => {
+                              const finalMime = recorder.mimeType || mimeType || 'audio/webm';
+                              const blob = new Blob(micTestChunksRef.current, { type: finalMime });
+                              handle.cleanup();
+                              micMonitorRef.current = null;
+                              setMicMonitoring(false);
+                              setMicLevel(0);
+
+                              if (micTestAudioUrl) URL.revokeObjectURL(micTestAudioUrl);
+                              const previewUrl = URL.createObjectURL(blob);
+                              setMicTestAudioUrl(previewUrl);
+
+                              if (blob.size < 200) {
+                                setMicTestError('Recording was empty — try increasing Mic Sensitivity or switching mic.');
+                                return;
+                              }
+
+                              setMicTestTranscribing(true);
+                              try {
+                                const res = await transcribeAudioBlob(blob, finalMime);
+                                if (res.error) {
+                                  setMicTestError(res.error);
+                                } else if (res.noSpeech || !res.transcript) {
+                                  setMicTestError(
+                                    `No speech detected (${res.model || asrModel}, ${res.durationMs || 0}ms). Try raising Mic Sensitivity or switching microphones.`
+                                  );
+                                } else {
+                                  setMicTestTranscript(res.transcript);
+                                  setMicTestMeta(
+                                    `${res.model || asrModel} · ${res.durationMs || 0}ms · ${(blob.size / 1024).toFixed(1)}KB`
+                                  );
+                                }
+                              } finally {
+                                setMicTestTranscribing(false);
+                              }
+                            };
+
+                            recorder.start(300);
+                            setMicTestRecording(true);
+                          } catch (err) {
+                            stopMicTester();
+                            setMicTestError(err instanceof Error ? err.message : 'Microphone test failed.');
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          micTestRecording
+                            ? 'bg-red-600/85 border-red-400 text-white animate-pulse'
+                            : 'bg-amber-600/80 hover:bg-amber-500 border-amber-400/50 text-white'
+                        }`}
+                      >
+                        {micTestTranscribing ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : micTestRecording ? (
+                          <Square size={11} />
+                        ) : (
+                          <Mic size={12} />
+                        )}
+                        <span>
+                          {micTestTranscribing
+                            ? 'Transcribing...'
+                            : micTestRecording
+                              ? 'Stop & Transcribe'
+                              : 'Test Record & Transcribe'}
+                        </span>
+                      </button>
+
+                      {micTestAudioUrl && !micTestRecording && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (micTestPlaybackRef.current) {
+                              micTestPlaybackRef.current.pause();
+                            }
+                            const a = new Audio(micTestAudioUrl);
+                            micTestPlaybackRef.current = a;
+                            a.play().catch(() => {});
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-[11px] text-gray-200"
+                          title="Play back your recorded microphone audio"
+                        >
+                          <Play size={11} />
+                          <span>Hear Mic</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Live Level Meter Bar */}
+                  <div className="space-y-1">
+                    <div className="h-2.5 w-full rounded-full bg-black/60 border border-white/10 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-75 rounded-full ${
+                          micLevel > 85 ? 'bg-red-500' : micLevel > 45 ? 'bg-amber-400' : 'bg-emerald-400'
+                        }`}
+                        style={{ width: `${Math.max(micMonitoring ? 3 : 0, micLevel)}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-gray-400">
+                      <span>
+                        {micMonitoring
+                          ? `Input level: ${micLevel}% (Peak: ${micPeak}%)`
+                          : 'Tap "Monitor Mic" or "Test Record & Transcribe" to check your mic level'}
+                      </span>
+                      {micMonitoring && micPeak < 12 && (
+                        <span className="text-amber-300">Low signal — raise sensitivity or switch mic</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {micTestError && (
+                    <div className="px-2.5 py-1.5 rounded bg-red-500/15 border border-red-500/35 text-red-200 text-xs">
+                      {micTestError}
+                    </div>
+                  )}
+
+                  {micTestTranscript && (
+                    <div className="px-2.5 py-2 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-100 text-xs space-y-1">
+                      <div className="font-medium">&ldquo;{micTestTranscript}&rdquo;</div>
+                      {micTestMeta && <div className="text-[10px] text-emerald-300/75 font-mono">{micTestMeta}</div>}
+                    </div>
+                  )}
+                </div>
+
+                {/* Optional Custom ASR API Key */}
                 <div>
-                  <label className="block text-xs text-gray-400 mb-1">
+                  <label className="block text-[11px] text-gray-400 mb-1">
                     Custom {asrProvider === 'openrouter' ? 'OpenRouter' : 'Gemini'} Key for ASR{' '}
                     <span className="text-gray-500">(optional — leave blank for server default)</span>
                   </label>
@@ -987,7 +1347,6 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                   </div>
                 </div>
               </section>
-            </div>
 
             {/* 4. Optional API Keys (Admin) */}
             {isAdmin && (

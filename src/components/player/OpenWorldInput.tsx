@@ -19,7 +19,12 @@ import { Send, Loader2, Mic, MicOff, StickyNote, ImagePlus, X, Zap } from 'lucid
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { useProjectStore } from '@/stores/useProjectStore';
 import { Modal } from '@components/common';
-import { transcribeAudioBlob, pickSupportedAudioMime } from '@/services/asrService';
+import {
+  transcribeAudioBlob,
+  pickSupportedAudioMime,
+  openEnhancedMicStream,
+  type EnhancedMicHandle,
+} from '@/services/asrService';
 
 // =============================================================================
 // TYPES
@@ -59,7 +64,7 @@ export default function OpenWorldInput({
   const [asrError, setAsrError] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
-  const streamRef = useRef<MediaStream | null>(null);
+  const micHandleRef = useRef<EnhancedMicHandle | null>(null);
 
   // ── Notes modal state ──
   const [showNotes, setShowNotes] = useState(false);
@@ -140,18 +145,13 @@ export default function OpenWorldInput({
   const startRecording = useCallback(async () => {
     try {
       setAsrError(null);
-      const settings = useImageGenStore.getState();
-      const deviceId = settings.asr?.deviceId || '';
-
-      const audio: boolean | MediaTrackConstraints = deviceId
-        ? { deviceId: { exact: deviceId } }
-        : true;
-
-      const stream = await navigator.mediaDevices.getUserMedia({ audio });
-      streamRef.current = stream;
+      const mic = await openEnhancedMicStream();
+      micHandleRef.current = mic;
 
       const mimeType = pickSupportedAudioMime();
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const recorder = mimeType
+        ? new MediaRecorder(mic.processedStream, { mimeType })
+        : new MediaRecorder(mic.processedStream);
       mediaRecorderRef.current = recorder;
       chunksRef.current = [];
 
@@ -160,18 +160,22 @@ export default function OpenWorldInput({
       };
 
       recorder.onstop = () => {
-        const blob = new Blob(chunksRef.current, { type: mimeType });
+        micHandleRef.current?.cleanup();
+        micHandleRef.current = null;
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || mimeType });
         if (blob.size < 100) {
           console.warn('[ASR] Recording too short or empty, skipping transcription');
           setRecordingState('idle');
           return;
         }
-        transcribeAudio(blob, mimeType);
+        transcribeAudio(blob, recorder.mimeType || mimeType);
       };
 
       recorder.start(400);
       setRecordingState('recording');
     } catch (err) {
+      micHandleRef.current?.cleanup();
+      micHandleRef.current = null;
       console.error('[ASR] Failed to start recording:', err);
       setAsrError('Microphone unavailable or permission denied.');
       setRecordingState('idle');
@@ -184,10 +188,9 @@ export default function OpenWorldInput({
   const stopRecording = useCallback(() => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+    } else if (micHandleRef.current) {
+      micHandleRef.current.cleanup();
+      micHandleRef.current = null;
     }
     setRecordingState('transcribing');
   }, []);
@@ -239,8 +242,9 @@ export default function OpenWorldInput({
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop();
       }
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
+      if (micHandleRef.current) {
+        micHandleRef.current.cleanup();
+        micHandleRef.current = null;
       }
     };
   }, []);

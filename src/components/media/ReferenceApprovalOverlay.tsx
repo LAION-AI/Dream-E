@@ -39,7 +39,12 @@ import {
   Volume2,
 } from 'lucide-react';
 import { authFetch } from '@services/authService';
-import { transcribeAudioBlob, pickSupportedAudioMime } from '@/services/asrService';
+import {
+  transcribeAudioBlob,
+  pickSupportedAudioMime,
+  openEnhancedMicStream,
+  type EnhancedMicHandle,
+} from '@/services/asrService';
 import { useImageGenStore } from '@/stores/useImageGenStore';
 import { useProjectStore } from '@stores/useProjectStore';
 import { GEMINI_VOICE_CATALOG, DEFAULT_NARRATOR_VOICE, pickVoiceForCharacter } from '@/utils/geminiVoices';
@@ -309,18 +314,22 @@ export default function ReferenceApprovalOverlay({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
+      const mic: EnhancedMicHandle = await openEnhancedMicStream();
+      streamRef.current = mic.rawStream;
       const mimeType = pickSupportedAudioMime();
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const recorder = mimeType
+        ? new MediaRecorder(mic.processedStream, { mimeType })
+        : new MediaRecorder(mic.processedStream);
       mediaRecorderRef.current = recorder;
       chunksRef.current = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunksRef.current.push(ev.data);
       };
       recorder.onstop = async () => {
-        const blob = new Blob(chunksRef.current, { type: mimeType });
-        const result = await transcribeAudioBlob(blob, mimeType);
+        mic.cleanup();
+        streamRef.current = null;
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || mimeType });
+        const result = await transcribeAudioBlob(blob, recorder.mimeType || mimeType);
         if (result.error) {
           setErrorMsg(result.error);
         } else if (result.transcript) {

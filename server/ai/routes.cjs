@@ -142,7 +142,7 @@ function resolveRuntimeConfig(db) {
 
   const asrProvider = cfg.asr_provider || process.env.DREAME_ASR_PROVIDER || (openrouterKey ? 'openrouter' : 'gemini');
   const asrModel = cfg.asr_model || process.env.DREAME_ASR_MODEL || (
-    asrProvider === 'openrouter' ? 'x-ai/grok-stt-2.0' : 'gemini-2.5-flash-lite'
+    asrProvider === 'openrouter' ? 'google/gemini-3.5-transcribe' : 'gemini-2.5-flash-lite'
   );
   const asrApiKey = cfg.asr_api_key || (asrProvider === 'openrouter' ? openrouterKey : geminiKey);
 
@@ -239,25 +239,32 @@ function wavToMp324k(wavBuf) {
 }
 
 /**
- * Convert arbitrary recorded audio (webm/opus/mp4/ogg) to 16kHz mono WAV via ffmpeg
- * so OpenRouter `input_audio` accepts it reliably across every browser.
+ * Convert recorded audio (webm/opus/mp4/ogg/wav) to speech-normalized 16kHz mono WAV
+ * via ffmpeg (`highpass=f=75,dynaudnorm`) so quiet microphones come through crisp
+ * and loud without clipping across every OpenRouter STT / Gemini model.
  */
 async function transcodeToWavBase64(audioBase64, mimeType = 'audio/webm') {
-  if (mimeType.includes('wav')) return { base64: audioBase64, format: 'wav' };
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dreame-asr-'));
   try {
-    const ext = mimeType.includes('mp4') || mimeType.includes('m4a') ? 'm4a'
-      : mimeType.includes('ogg') ? 'ogg'
-        : mimeType.includes('mp3') || mimeType.includes('mpeg') ? 'mp3'
-          : 'webm';
+    const ext = mimeType.includes('wav') ? 'wav'
+      : mimeType.includes('mp4') || mimeType.includes('m4a') ? 'm4a'
+        : mimeType.includes('ogg') ? 'ogg'
+          : mimeType.includes('mp3') || mimeType.includes('mpeg') ? 'mp3'
+            : 'webm';
     const inFile = path.join(tmpDir, `in.${ext}`);
     const outFile = path.join(tmpDir, 'out.wav');
     fs.writeFileSync(inFile, Buffer.from(audioBase64, 'base64'));
     await execFileAsync(FFMPEG_BIN, [
-      '-y', '-i', inFile, '-ac', '1', '-ar', '16000', '-f', 'wav', outFile,
+      '-y', '-i', inFile,
+      '-af', 'highpass=f=75,dynaudnorm=f=150:g=15:p=0.92:m=10',
+      '-ac', '1', '-ar', '16000', '-f', 'wav', outFile,
     ], { timeout: 25_000 });
     const wavBuf = fs.readFileSync(outFile);
     return { base64: wavBuf.toString('base64'), format: 'wav' };
+  } catch (err) {
+    // If wav input already, fall back to raw wav if filter ever errors
+    if (mimeType.includes('wav')) return { base64: audioBase64, format: 'wav' };
+    throw err;
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
@@ -1317,11 +1324,11 @@ router.post('/transcribe-audio', async (req, res) => {
         return res.status(503).json({ error: 'OpenRouter API key not configured for ASR.' });
       }
       const { base64: wavB64, format } = await transcodeToWavBase64(audioData, mimeType);
-      const orModel = asrModel.includes('/') ? asrModel : 'x-ai/grok-stt-2.0';
-      const useDedicatedSttEndpoint = /grok-stt|whisper|transcribe/i.test(orModel);
+      const orModel = asrModel.includes('/') ? asrModel : 'google/gemini-3.5-transcribe';
+      const useDedicatedSttEndpoint = /(transcribe|stt|whisper|scribe|nova-3|chirp|parakeet|asr|universal-3|azure-llm-speech)/i.test(orModel);
 
       if (useDedicatedSttEndpoint) {
-        // Dedicated fast STT endpoint on OpenRouter (e.g. x-ai/grok-stt-2.0)
+        // Dedicated fast STT endpoint on OpenRouter (Gemini 3.5 Transcribe, ElevenLabs Scribe, Voxtral, GPT Transcribe, Grok STT, Whisper, Deepgram, Chirp, Parakeet, etc.)
         const orRes = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
           method: 'POST',
           headers: {
@@ -1340,7 +1347,9 @@ router.post('/transcribe-audio', async (req, res) => {
           return res.status(502).json({ error: `OpenRouter STT error (${orRes.status}): ${errText.slice(0, 300)}` });
         }
         const orData = await orRes.json();
-        transcript = String(orData.text || orData.transcript || '').trim();
+        transcript = String(orData.text || orData.transcript || '')
+          .replace(/<\|[^|>]+\|>/g, '')
+          .trim();
       } else {
         // Multimodal chat-completion audio transcription (Gemini Flash Lite, GPT Audio Mini, etc.)
         const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {

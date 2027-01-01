@@ -16,7 +16,12 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { BookOpen, X, Send, Mic, MicOff, Loader2, Volume2, VolumeX, Sparkles, Trash2 } from 'lucide-react';
-import { transcribeAudioBlob, pickSupportedAudioMime } from '@/services/asrService';
+import {
+  transcribeAudioBlob,
+  pickSupportedAudioMime,
+  openEnhancedMicStream,
+  type EnhancedMicHandle,
+} from '@/services/asrService';
 
 // --- Types ---
 
@@ -238,6 +243,7 @@ export default function StorytellerChatPanel({
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [asrError, setAsrError] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const micHandleRef = useRef<EnhancedMicHandle | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -322,13 +328,12 @@ export default function StorytellerChatPanel({
     onStopTTS?.();
 
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setAsrError('Microphone is not supported in this browser.');
-        return;
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mic = await openEnhancedMicStream();
+      micHandleRef.current = mic;
       const mimeType = pickSupportedAudioMime();
-      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const recorder = mimeType
+        ? new MediaRecorder(mic.processedStream, { mimeType })
+        : new MediaRecorder(mic.processedStream);
       audioChunksRef.current = [];
 
       recorder.ondataavailable = (ev) => {
@@ -336,13 +341,14 @@ export default function StorytellerChatPanel({
       };
 
       recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        micHandleRef.current?.cleanup();
+        micHandleRef.current = null;
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || mimeType || 'audio/webm' });
         if (blob.size < 400) return;
 
         setIsTranscribing(true);
         try {
-          const res = await transcribeAudioBlob(blob);
+          const res = await transcribeAudioBlob(blob, recorder.mimeType || mimeType || 'audio/webm');
           if (res.error) {
             setAsrError(res.error);
             return;
