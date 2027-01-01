@@ -15,7 +15,7 @@
 
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { BookOpen, X, Send, Mic, MicOff, Loader2, Volume2, VolumeX, Sparkles, Trash2 } from 'lucide-react';
+import { BookOpen, X, Send, Mic, MicOff, Loader2, Volume2, VolumeX, Sparkles, Trash2, Pencil, RotateCcw, Check } from 'lucide-react';
 import {
   transcribeAudioBlob,
   pickSupportedAudioMime,
@@ -36,6 +36,7 @@ export interface StorytellerMessage {
 interface StorytellerChatPanelProps {
   messages: StorytellerMessage[];
   onSendMessage: (text: string) => void;
+  onEditAndResubmit?: (messageIndex: number, newText: string) => void;
   onClose: () => void;
   isGenerating: boolean;
   streamingText: string;
@@ -224,6 +225,7 @@ function formatTime(ts: number): string {
 export default function StorytellerChatPanel({
   messages,
   onSendMessage,
+  onEditAndResubmit,
   onClose,
   isGenerating,
   streamingText,
@@ -237,6 +239,8 @@ export default function StorytellerChatPanel({
 }: StorytellerChatPanelProps) {
   const [visible, setVisible] = useState(false);
   const [inputText, setInputText] = useState('');
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState('');
 
   // Built-in ASR microphone state
   const [isRecording, setIsRecording] = useState(false);
@@ -257,11 +261,26 @@ export default function StorytellerChatPanel({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleClose();
+      if (e.key === 'Escape') {
+        if (editingIndex !== null) {
+          setEditingIndex(null);
+          setEditDraft('');
+        } else {
+          handleClose();
+        }
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   });
+
+  // Cancel any active inline edit if generation starts
+  useEffect(() => {
+    if (isGenerating && editingIndex !== null) {
+      setEditingIndex(null);
+      setEditDraft('');
+    }
+  }, [isGenerating, editingIndex]);
 
   // Clean up mic recorder on unmount
   useEffect(() => {
@@ -504,9 +523,48 @@ export default function StorytellerChatPanel({
           {messages.map((msg, i) => (
             <MessageBubble
               key={i}
+              index={i}
               message={msg}
               ttsState={ttsState}
               includeInStory={includeInStory}
+              isGenerating={isGenerating}
+              isEditing={editingIndex === i}
+              editDraft={editingIndex === i ? editDraft : ''}
+              onStartEdit={
+                onEditAndResubmit && msg.role === 'user' && !isGenerating
+                  ? () => {
+                      setEditingIndex(i);
+                      setEditDraft(msg.content);
+                    }
+                  : undefined
+              }
+              onChangeEditDraft={setEditDraft}
+              onCancelEdit={() => {
+                setEditingIndex(null);
+                setEditDraft('');
+              }}
+              onCommitEdit={
+                onEditAndResubmit
+                  ? (newText) => {
+                      const cleaned = newText.trim();
+                      if (!cleaned || isGenerating) return;
+                      onStopTTS?.();
+                      setEditingIndex(null);
+                      setEditDraft('');
+                      onEditAndResubmit(i, cleaned);
+                    }
+                  : undefined
+              }
+              onRegenerate={
+                onEditAndResubmit && msg.role === 'user' && !isGenerating
+                  ? () => {
+                      onStopTTS?.();
+                      setEditingIndex(null);
+                      setEditDraft('');
+                      onEditAndResubmit(i, msg.content);
+                    }
+                  : undefined
+              }
               onReadAloud={onReadAloud}
               onStopTTS={onStopTTS}
             />
@@ -624,15 +682,33 @@ export default function StorytellerChatPanel({
 // --- Message bubble sub-component ---
 
 function MessageBubble({
+  index,
   message,
   ttsState,
   includeInStory,
+  isGenerating,
+  isEditing,
+  editDraft,
+  onStartEdit,
+  onChangeEditDraft,
+  onCancelEdit,
+  onCommitEdit,
+  onRegenerate,
   onReadAloud,
   onStopTTS,
 }: {
+  index: number;
   message: StorytellerMessage;
   ttsState: 'idle' | 'loading' | 'playing' | 'disabled';
   includeInStory: boolean;
+  isGenerating: boolean;
+  isEditing: boolean;
+  editDraft: string;
+  onStartEdit?: () => void;
+  onChangeEditDraft?: (val: string) => void;
+  onCancelEdit?: () => void;
+  onCommitEdit?: (newText: string) => void;
+  onRegenerate?: () => void;
   onReadAloud?: (text: string) => void;
   onStopTTS?: () => void;
 }) {
@@ -640,37 +716,88 @@ function MessageBubble({
   const isSpeaking = ttsState === 'playing' || ttsState === 'loading';
 
   return (
-    <div className={`flex gap-2.5 items-start ${isUser ? 'flex-row-reverse' : ''}`}>
+    <div className={`flex gap-2.5 items-start ${isUser ? 'flex-row-reverse' : ''}`} data-msg-index={index}>
       {!isUser && (
         <div className="w-7 h-7 rounded-full bg-amber-500/20 border border-amber-400/30 flex items-center justify-center flex-shrink-0 mt-1">
           <BookOpen size={13} className="text-amber-300" />
         </div>
       )}
 
-      <div className={`max-w-[86%] ${isUser ? 'text-right' : ''}`}>
-        <div
-          className="rounded-2xl px-4 py-3 inline-block text-left text-sm"
-          style={
-            isUser
-              ? {
-                  background: 'rgba(146, 82, 28, 0.52)',
-                  border: '1px solid rgba(217, 140, 66, 0.3)',
-                  color: 'rgba(255, 248, 235, 0.96)',
+      <div className={`${isEditing ? 'w-[92%]' : 'max-w-[86%]'} ${isUser ? 'text-right' : ''}`}>
+        {isUser && isEditing ? (
+          <div
+            className="rounded-2xl p-3 text-left space-y-2"
+            style={{
+              background: 'rgba(110, 62, 20, 0.72)',
+              border: '1px solid rgba(251, 191, 36, 0.55)',
+            }}
+          >
+            <div className="flex items-center justify-between text-[11px] font-semibold text-amber-200">
+              <span>Edit message &amp; resubmit</span>
+              <span className="text-amber-200/60 font-normal">Replaces reply below</span>
+            </div>
+            <textarea
+              value={editDraft}
+              onChange={(e) => onChangeEditDraft?.(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  if (editDraft.trim()) onCommitEdit?.(editDraft);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onCancelEdit?.();
                 }
-              : {
-                  background: 'rgba(42, 29, 16, 0.9)',
-                  border: '1px solid rgba(217, 119, 6, 0.2)',
-                  color: 'rgba(255, 248, 235, 0.92)',
-                  fontFamily: 'Georgia, "Times New Roman", serif',
-                }
-          }
-        >
-          {isUser ? (
-            <p className="whitespace-pre-wrap leading-relaxed">{message.content}</p>
-          ) : (
-            <div>{renderStorytellerMarkdown(message.content)}</div>
-          )}
-        </div>
+              }}
+              rows={3}
+              autoFocus
+              className="w-full rounded-xl bg-black/45 border border-amber-400/40 px-3 py-2 text-sm text-white placeholder-white/40 focus:outline-none focus:border-amber-300 resize-y"
+              placeholder="Edit your message..."
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={onCancelEdit}
+                className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white/80"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!editDraft.trim() || isGenerating}
+                onClick={() => editDraft.trim() && onCommitEdit?.(editDraft)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-xs font-semibold text-white shadow"
+              >
+                <Check size={13} />
+                <span>Save &amp; Resubmit</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div
+            className="rounded-2xl px-4 py-3 inline-block text-left text-sm"
+            style={
+              isUser
+                ? {
+                    background: 'rgba(146, 82, 28, 0.52)',
+                    border: '1px solid rgba(217, 140, 66, 0.3)',
+                    color: 'rgba(255, 248, 235, 0.96)',
+                  }
+                : {
+                    background: 'rgba(42, 29, 16, 0.9)',
+                    border: '1px solid rgba(217, 119, 6, 0.2)',
+                    color: 'rgba(255, 248, 235, 0.92)',
+                    fontFamily: 'Georgia, "Times New Roman", serif',
+                  }
+            }
+          >
+            {isUser ? (
+              <p className="whitespace-pre-wrap leading-relaxed">{message.content}</p>
+            ) : (
+              <div>{renderStorytellerMarkdown(message.content)}</div>
+            )}
+          </div>
+        )}
 
         {!isUser && message.appliedActions && message.appliedActions.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mt-1.5">
@@ -686,8 +813,29 @@ function MessageBubble({
           </div>
         )}
 
-        <div className={`flex flex-wrap items-center gap-2 mt-1 ${isUser ? 'justify-end' : 'justify-start'}`}>
+        <div className={`flex flex-wrap items-center gap-1.5 mt-1 ${isUser ? 'justify-end' : 'justify-start'}`}>
           <span className="text-[10px] text-white/35">{formatTime(message.timestamp)}</span>
+          {isUser && !isEditing && !isGenerating && onStartEdit && (
+            <button
+              type="button"
+              onClick={onStartEdit}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/5 hover:bg-amber-500/25 border border-amber-400/20 text-[10px] text-amber-200/80 hover:text-white transition-colors"
+              title="Edit message & resubmit"
+            >
+              <Pencil size={11} />
+              <span>Edit</span>
+            </button>
+          )}
+          {isUser && !isEditing && !isGenerating && onRegenerate && (
+            <button
+              type="button"
+              onClick={onRegenerate}
+              className="inline-flex items-center gap-1 p-1 rounded-md bg-white/5 hover:bg-amber-500/25 border border-amber-400/20 text-amber-200/75 hover:text-white transition-colors"
+              title="Resubmit & regenerate reply"
+            >
+              <RotateCcw size={11} />
+            </button>
+          )}
           {!isUser && message.includedInSceneId && (
             <span className="text-[10px] text-emerald-300/75">✓ In Szene übernommen</span>
           )}

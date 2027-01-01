@@ -3548,21 +3548,38 @@ export default function AdventureEngine() {
    * COMPLETE verbatim wording of every scene, all entity profiles/histories,
    * live variables, and agentic live-edit execution when requested.
    */
-  const handleStorytellerSend = useCallback(async (text: string) => {
-    const userMsg = { role: 'user' as const, content: text, timestamp: Date.now() };
-    const priorHistory = storytellerMessagesRef.current
+  const handleStorytellerSend = useCallback(async (text: string, editFromIndex?: number) => {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    // If editing an earlier message, rewind to right before that message so the
+    // old message + old Storyteller reply (and any later turns) are cleanly replaced.
+    const isEdit = typeof editFromIndex === 'number' && editFromIndex >= 0 && editFromIndex < storytellerMessagesRef.current.length;
+    const baseMessages = isEdit
+      ? storytellerMessagesRef.current.slice(0, editFromIndex)
+      : storytellerMessagesRef.current;
+
+    const userMsg = { role: 'user' as const, content: cleaned, timestamp: Date.now() };
+    const priorHistory = baseMessages
       .slice(-16)
       .map((m) => ({ role: m.role, content: m.content }));
-    const withUser = [...storytellerMessagesRef.current, userMsg];
+    const withUser = [...baseMessages, userMsg];
+    storytellerMessagesRef.current = withUser;
     setStorytellerMessages(withUser);
-    persistStorytellerState(withUser, storytellerIncludeRef.current, 'storyteller-user-msg');
+    persistStorytellerState(
+      withUser,
+      storytellerIncludeRef.current,
+      isEdit ? 'storyteller-edit-resubmit' : 'storyteller-user-msg'
+    );
     setStorytellerGenerating(true);
     setStorytellerStreamText('');
 
     // Build FULL VERBATIM game context for the storyteller (complete scene texts + full profiles!)
     const project = useProjectStore.getState().currentProject;
     const playerSession = usePlayerStore.getState().session;
-    if (!project || !playerSession) return;
+    if (!project || !playerSession) {
+      setStorytellerGenerating(false);
+      return;
+    }
 
     let gameContext = '';
     try {
@@ -3583,7 +3600,7 @@ export default function AdventureEngine() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        message: text,
+        message: cleaned,
         systemPrompt,
         gameContext,
         history: priorHistory,
@@ -3615,8 +3632,14 @@ export default function AdventureEngine() {
             if (parsed.type === 'text') {
               fullText += parsed.text;
               setStorytellerStreamText(stripStorytellerActionsForDisplay(fullText));
+            } else if (parsed.type === 'error') {
+              throw new Error(parsed.error || 'Storyteller stream error');
             }
-          } catch {}
+          } catch (parseErr) {
+            if (parseErr instanceof Error && parseErr.message !== 'Unexpected end of JSON input' && !parseErr.message.startsWith('Unexpected token')) {
+              throw parseErr;
+            }
+          }
         }
       }
 
@@ -3631,6 +3654,7 @@ export default function AdventureEngine() {
         ...(appliedActions.length > 0 ? { appliedActions } : {}),
       };
       const finalMsgs = [...storytellerMessagesRef.current, assistantMsg];
+      storytellerMessagesRef.current = finalMsgs;
       setStorytellerMessages(finalMsgs);
       persistStorytellerState(finalMsgs, storytellerIncludeRef.current, 'storyteller-reply');
       setStorytellerGenerating(false);
@@ -3649,7 +3673,9 @@ export default function AdventureEngine() {
           content: `(The Storyteller is unavailable right now. Error: ${err.message || 'Unknown error'}.)`,
           timestamp: Date.now(),
         };
-        setStorytellerMessages(prev => [...prev, errorMsg]);
+        const withErr = [...storytellerMessagesRef.current, errorMsg];
+        storytellerMessagesRef.current = withErr;
+        setStorytellerMessages(withErr);
       }
       setStorytellerGenerating(false);
       setStorytellerStreamText('');
@@ -5015,6 +5041,10 @@ export default function AdventureEngine() {
         <StorytellerChatPanel
           messages={storytellerMessages}
           onSendMessage={handleStorytellerSend}
+          onEditAndResubmit={(msgIndex, newText) => {
+            stopTTS();
+            handleStorytellerSend(newText, msgIndex);
+          }}
           onClose={() => setShowStorytellerChat(false)}
           isGenerating={storytellerGenerating}
           streamingText={storytellerStreamText}
