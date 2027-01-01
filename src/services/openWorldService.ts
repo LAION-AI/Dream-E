@@ -1092,7 +1092,8 @@ export function generateOpenWorldScene(
               if (isDreamRoom) return; // Dream Room creates new entities first — let Step 4.5 build portraits!
               const missingRef = earlyPayload.presentEntityIds.some((eid) => {
                 const ent = project.entities?.find((e) => e.id === eid);
-                return ent && ent.category !== 'concept' && !(ent.referenceImage && ent.referenceImage.trim());
+                const hasAnyRef = Boolean(ent?.referenceImage?.trim() || ent?.styleSheetImage?.trim());
+                return ent && ent.category !== 'concept' && !hasAnyRef;
               });
               if (missingRef) {
                 console.log('[OpenWorld] Early image deferred — an entity in presentEntityIds still needs a portrait first');
@@ -1296,9 +1297,37 @@ export function generateOpenWorldScene(
           for (const eid of allSceneEntityIds) {
             const entity = project.entities?.find(e => e.id === eid);
             if (!entity) continue;
-            // Never auto-generate portraits for abstract concepts, and never overwrite an existing ref (even an asset: ref!)
+            // Never auto-generate portraits for abstract concepts, and NEVER overwrite an existing
+            // referenceImage OR styleSheetImage!
             if (entity.category === 'concept') continue;
-            if (entity.referenceImage && entity.referenceImage.trim().length > 0) continue;
+            if ((entity.referenceImage && entity.referenceImage.trim().length > 0) ||
+                (entity.styleSheetImage && entity.styleSheetImage.trim().length > 0)) {
+              continue;
+            }
+
+            // Double-check the server asset store before generating! If a reference or style sheet
+            // already exists on the server (e.g. local IndexedDB had a stale empty field), RECOVER
+            // that existing asset reference instead of regenerating without user permission!
+            try {
+              const refAssetId = `${project.id}_${eid}_referenceImage`;
+              const headRef = await authFetch(`/api/v2/assets/${encodeURIComponent(refAssetId)}`, { method: 'HEAD' });
+              if (headRef.ok) {
+                console.log(`[OpenWorld] Step 4.5: Recovered existing server referenceImage for ${entity.name} — skipping regeneration!`);
+                onEntityImageReady(eid, `asset:${refAssetId}`);
+                newlyGeneratedRefImages.set(eid, `asset:${refAssetId}`);
+                continue;
+              }
+              const sheetAssetId = `${project.id}_${eid}_styleSheetImage`;
+              const headSheet = await authFetch(`/api/v2/assets/${encodeURIComponent(sheetAssetId)}`, { method: 'HEAD' });
+              if (headSheet.ok) {
+                console.log(`[OpenWorld] Step 4.5: Recovered existing server styleSheetImage for ${entity.name} — skipping regeneration!`);
+                onEntityImageReady(eid, `asset:${sheetAssetId}`);
+                newlyGeneratedRefImages.set(eid, `asset:${sheetAssetId}`);
+                continue;
+              }
+            } catch {
+              // Offline or transient network error — proceed cautiously
+            }
 
             // Use the AI's prompt from generateEntityImages if provided,
             // otherwise build one from the entity's profile

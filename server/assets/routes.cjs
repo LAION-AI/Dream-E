@@ -113,6 +113,26 @@ function detectMimeType(buffer) {
 }
 
 // ---------------------------------------------------------------------------
+// HEAD /:id — Fast existence check (prevents client from regenerating existing assets)
+// ---------------------------------------------------------------------------
+
+router.head('/:id', async (req, res) => {
+  try {
+    const db = await getDb();
+    const assetRow = verifyAssetAccess(db, req.params.id, req.userId, res);
+    if (!assetRow) return;
+    const [assetId, projectId, , , mimeType, size] = assetRow;
+    const assetPath = path.join(ASSETS_DIR, projectId, `${assetId}.bin`);
+    if (!fs.existsSync(assetPath)) return res.status(404).end();
+    res.setHeader('Content-Type', mimeType || 'application/octet-stream');
+    res.setHeader('Content-Length', String(size || fs.statSync(assetPath).size));
+    res.status(200).end();
+  } catch {
+    res.status(500).end();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // GET /:id — Download an asset
 // ---------------------------------------------------------------------------
 
@@ -241,8 +261,31 @@ router.put('/:id', async (req, res) => {
       fs.mkdirSync(projectAssetsDir, { recursive: true });
     }
 
-    // Write the binary file to disk.
+    // Write the binary file to disk — if replacing an existing asset with different bytes,
+    // automatically keep a timestamped backup copy in `_backups/` (up to 5 per asset)
+    // so character portraits & style sheets can ALWAYS be recovered!
     const assetPath = path.join(projectAssetsDir, `${assetId}.bin`);
+    if (fs.existsSync(assetPath)) {
+      try {
+        const oldBuf = fs.readFileSync(assetPath);
+        if (oldBuf.length > 0 && !oldBuf.equals(buffer)) {
+          const backupDir = path.join(ASSETS_DIR, '_backups');
+          if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+          const backupPath = path.join(backupDir, `${assetId}.${Date.now()}.bin`);
+          fs.writeFileSync(backupPath, oldBuf);
+          const prefix = `${assetId}.`;
+          const allBaks = fs.readdirSync(backupDir)
+            .filter((f) => f.startsWith(prefix) && f.endsWith('.bin'))
+            .sort()
+            .reverse();
+          for (const stale of allBaks.slice(5)) {
+            try { fs.unlinkSync(path.join(backupDir, stale)); } catch {}
+          }
+        }
+      } catch (bakErr) {
+        console.warn('[ASSETS] Could not archive previous asset version:', bakErr.message);
+      }
+    }
     fs.writeFileSync(assetPath, buffer);
 
     // Upsert the asset record in the database.

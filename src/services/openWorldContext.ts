@@ -372,8 +372,9 @@ function formatEntitySummary(entity: Entity): string {
   const summary = entity.summary || entity.description?.slice(0, 150) || 'No description';
   const pcTag = entity.isPlayerCharacter ? ' [PLAYER CHARACTER]' : '';
   const voiceTag = entity.ttsVoice ? ` [Voice: ${entity.ttsVoice}]` : '';
+  const hasRef = Boolean(entity.referenceImage?.trim() || entity.styleSheetImage?.trim());
   const sheetTag = entity.styleSheetImage ? ' [Has Style Sheet]' : '';
-  const imageWarning = !entity.referenceImage
+  const imageWarning = !hasRef && entity.category !== 'concept'
     ? ' [⚠ NO REFERENCE IMAGE — include in generateEntityImages]'
     : '';
   return `  [${entity.id}] ${entity.category}: ${entity.name}${pcTag}${voiceTag}${sheetTag} — ${summary}${imageWarning}`;
@@ -388,11 +389,8 @@ function formatEntityFull(entity: Entity): string {
     `### ${entity.category.toUpperCase()}: ${entity.name} [${entity.id}]${entity.isPlayerCharacter ? ' (PLAYER CHARACTER)' : ''}`,
   ];
   if (entity.ttsVoice) lines.push(`TTS Voice: ${entity.ttsVoice}`);
-  // Alert the writer LLM when an entity has no reference image.
-  // The system will auto-generate one before the scene image, but the LLM
-  // should also include a generateEntityImages entry with a detailed prompt
-  // to get the best possible portrait.
-  if (!entity.referenceImage) {
+  const hasRef = Boolean(entity.referenceImage?.trim() || entity.styleSheetImage?.trim());
+  if (!hasRef && entity.category !== 'concept') {
     lines.push('⚠ MISSING REFERENCE IMAGE: Include this entity in "generateEntityImages" with a detailed visual description prompt so a reference portrait can be generated.');
   }
   if (entity.summary) lines.push(`Summary: ${entity.summary}`);

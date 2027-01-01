@@ -2759,8 +2759,13 @@ export default function AdventureEngine() {
         persistCheckpoint('ow-music-ready');
       },
       currentImage,
-      // onEntityImageReady
+      // onEntityImageReady — NEVER overwrite an entity that already has a referenceImage or styleSheetImage!
       (entityId, imageDataUrl) => {
+        const existingEnt = useProjectStore.getState().currentProject?.entities?.find((e) => e.id === entityId);
+        if (existingEnt && ((existingEnt.referenceImage && existingEnt.referenceImage.trim()) || (existingEnt.styleSheetImage && existingEnt.styleSheetImage.trim()))) {
+          console.log(`[AdventureEngine] Preserved existing reference for ${existingEnt.name} (${entityId}) — ignoring auto-gen overwrite`);
+          return;
+        }
         console.log(`[AdventureEngine] Entity reference image ready: ${entityId}`);
         const unsuppressEntity = suppressHistoryRecording();
         useProjectStore.getState().updateEntity(entityId, { referenceImage: imageDataUrl });
@@ -3067,13 +3072,39 @@ export default function AdventureEngine() {
 
           const genEntityImage = async (entityId: string, prompt: string) => {
             try {
-              const ent = useProjectStore.getState().currentProject?.entities?.find((e) => e.id === entityId);
+              const curProj = useProjectStore.getState().currentProject;
+              const ent = curProj?.entities?.find((e) => e.id === entityId);
               if (!ent) return;
-              // NEVER auto-generate portraits for abstract concepts or overwrite an existing reference image!
+              // NEVER auto-generate portraits for abstract concepts or overwrite an existing referenceImage OR styleSheetImage!
               if (ent.category === 'concept') return;
-              if (ent.referenceImage && ent.referenceImage.trim().length > 0) {
-                console.log(`[AdventureEngine] Skipping ref gen for ${ent.name} — already has a referenceImage`);
+              if ((ent.referenceImage && ent.referenceImage.trim().length > 0) ||
+                  (ent.styleSheetImage && ent.styleSheetImage.trim().length > 0)) {
+                console.log(`[AdventureEngine] Skipping ref gen for ${ent.name} — already has a referenceImage or styleSheetImage`);
                 return;
+              }
+
+              // Double-check server before generating! If the entity ALREADY has a referenceImage
+              // or styleSheetImage stored on the server, recover its asset: ref instead of regenerating!
+              if (curProj?.id) {
+                try {
+                  const refAssetId = `${curProj.id}_${entityId}_referenceImage`;
+                  const headRef = await authFetch(`/api/v2/assets/${encodeURIComponent(refAssetId)}`, { method: 'HEAD' });
+                  if (headRef.ok) {
+                    console.log(`[AdventureEngine] Restored existing server referenceImage for ${ent.name} — blocked unauthorized regeneration!`);
+                    useProjectStore.getState().updateEntity(entityId, { referenceImage: `asset:${refAssetId}` });
+                    return;
+                  }
+                  const sheetAssetId = `${curProj.id}_${entityId}_styleSheetImage`;
+                  const headSheet = await authFetch(`/api/v2/assets/${encodeURIComponent(sheetAssetId)}`, { method: 'HEAD' });
+                  if (headSheet.ok) {
+                    console.log(`[AdventureEngine] Restored existing server styleSheetImage for ${ent.name} — blocked unauthorized regeneration!`);
+                    useProjectStore.getState().updateEntity(entityId, {
+                      referenceImage: `asset:${sheetAssetId}`,
+                      styleSheetImage: `asset:${sheetAssetId}`,
+                    });
+                    return;
+                  }
+                } catch {}
               }
 
               const styleTag = settings.defaultImageStyle?.trim();
@@ -3157,7 +3188,7 @@ export default function AdventureEngine() {
                     result.generateEntityImages && Object.keys(result.generateEntityImages).some(k => newEntityIdMap[k] === eid)) continue;
 
                 const entity = (latestProj.entities || []).find(e => e.id === eid);
-                if (entity && !entity.referenceImage) {
+                if (entity && !entity.referenceImage && !entity.styleSheetImage) {
                   const profile = entity.profile || {};
                   const appearance = [
                     profile.appearance, profile.hair, profile.build, profile.clothing,
