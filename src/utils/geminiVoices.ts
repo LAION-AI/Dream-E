@@ -114,9 +114,9 @@ export function inferEntityGender(entity?: Entity | null, fallbackName = ''): Vo
   // Common first-name fallback if still tied
   const first = (entity?.name || fallbackName).trim().split(/\s+/)[0]?.toLowerCase() || '';
   if (fScore === mScore && first) {
-    if (/(nadia|nadya|claire|paula|emily|anna|elena|maria|sofia|sarah|lisa|kate|julia|laura|emma|olivia|chloe|nina|olga|vera|daria|marta|lena|hannah|rachel|maya|diana|eva)$/.test(first)) {
+    if (/(brittany|britney|nadia|nadya|claire|paula|emily|anna|elena|maria|sofia|sophia|sophie|sarah|lisa|kate|katie|katherine|julia|laura|lauren|emma|olivia|chloe|nina|olga|vera|daria|marta|lena|hannah|rachel|maya|diana|eva|jessica|ashley|megan|amanda|samantha|nicole|stephanie|jennifer|victoria|natalie|rebecca|elizabeth|caroline|charlotte|grace|abigail|madison|amber|vanessa|valerie|monica|veronica|tiffany|courtney|melissa|michelle|danielle|heather|alyssa|kayla|brianna|allison|audrey|lily|zoe|zoey|mia|ava|ella|clara|alice|nora|lucy|anya|katya|natasha|svetlana|irina|marina|alisa|helen|susan|karen|linda|patricia|catherine|christine|christina|elisa|elise|fiona|freya|gabriella|gemma|hannah|isabella|isabelle|jade|jasmine|jenna|jill|joanna|josephine|joyce|karen|kaylee|kelly|kendra|kimberly|kirsten|kristen|kylie|leah|lillian|lydia|madeleine|maggie|margaret|molly|naomi|paige|penelope|phoebe|rachel|ruby|sabrina|sara|savannah|scarlett|selena|shannon|sienna|stella|sydney|tara|tessa|tracy|violet|wendy)$/.test(first)) {
       fScore += 3;
-    } else if (/(frank|gabe|greg|devon|kevin|john|mark|paul|david|michael|alex|daniel|james|robert|peter|thomas|lukas|max|ben|sam|jack|eric|adam|leo|victor|ivan|sergei)$/.test(first)) {
+    } else if (/(frank|gabe|greg|devon|kevin|john|mark|paul|david|michael|alex|daniel|james|robert|peter|thomas|lukas|lucas|max|ben|benjamin|sam|samuel|jack|eric|adam|leo|victor|ivan|sergei|karl|carl|marcus|ethan|noah|liam|mason|logan|oliver|elijah|william|henry|sebastian|owen|caleb|ryan|nathan|dylan|connor|aaron|charles|anthony|matthew|andrew|joshua|christopher|jonathan|nicholas|brandon|justin|tyler|kyle|zachary|brian|jason|jeffrey|scott|stephen|patrick|sean|derek|trevor|blake|chad|brad|troy|craig|keith|bruce|wayne|martin|christian|stefan|jan|tim|tom|tobias|florian|felix|philipp|niklas|moritz|jonas|julian|david|fabian)$/.test(first)) {
       mScore += 3;
     }
   }

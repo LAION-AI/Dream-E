@@ -119,14 +119,32 @@ function countWords(text: string): number {
 }
 
 /**
- * Resolve which Gemini TTS voice should speak a given speaker name.
+ * Normalize a speaker name by stripping markdown bold/headings, trailing colons,
+ * and inline screenplay parentheticals like `(CONT'D)`, `(V.O.)`, `(quietly)`.
  */
-function resolveVoiceForSpeaker(
+export function normalizeSpeakerName(rawSpeaker: string): string {
+  return rawSpeaker
+    .replace(/^#+\s*/, '')
+    .replace(/^\*+|\*+$/g, '')
+    .replace(/\s*\([^)]{1,80}\)\s*/g, ' ')
+    .replace(/[:\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Resolve which Gemini TTS voice should speak a given speaker name.
+ * Uses an optional per-session `voiceCache` so the same character ALWAYS keeps
+ * the exact same voice across every sentence and paragraph (even if the heading
+ * varies between `BRITTANY`, `BRITTANY (CONT'D)`, `Brittany`, or `BRITTANY SMITH`).
+ */
+export function resolveVoiceForSpeaker(
   speaker: string,
   narratorVoice: string,
-  entities: Entity[] = []
+  entities: Entity[] = [],
+  voiceCache?: Map<string, string>
 ): string {
-  const clean = speaker.replace(/^\*\*|\*\*$/g, '').trim();
+  const clean = normalizeSpeakerName(speaker);
   if (!clean || clean.toLowerCase() === 'narrator') {
     return narratorVoice || DEFAULT_NARRATOR_VOICE;
   }
@@ -143,7 +161,35 @@ function resolveVoiceForSpeaker(
     ) ||
     null;
 
-  return pickVoiceForCharacter(matched, clean, narratorVoice || DEFAULT_NARRATOR_VOICE, entities);
+  // Canonical cache key: prefer matched entity ID, otherwise first-name / normalized lower
+  const cacheKey = matched ? `entity:${matched.id}` : `name:${lower}`;
+  if (voiceCache?.has(cacheKey)) {
+    return voiceCache.get(cacheKey)!;
+  }
+  // Also check if another name variation with same first word already resolved (e.g. "brittany" vs "brittany miller")
+  const firstWord = lower.split(/\s+/)[0];
+  if (voiceCache && firstWord && firstWord.length >= 3) {
+    for (const [k, v] of voiceCache.entries()) {
+      if (k === `name:${firstWord}` || k.startsWith(`name:${firstWord} `)) {
+        voiceCache.set(cacheKey, v);
+        return v;
+      }
+    }
+  }
+
+  const resolved = pickVoiceForCharacter(
+    matched,
+    matched?.name || clean,
+    narratorVoice || DEFAULT_NARRATOR_VOICE,
+    entities
+  );
+  if (voiceCache) {
+    voiceCache.set(cacheKey, resolved);
+    if (firstWord && firstWord.length >= 3 && !voiceCache.has(`name:${firstWord}`)) {
+      voiceCache.set(`name:${firstWord}`, resolved);
+    }
+  }
+  return resolved;
 }
 
 /**
@@ -190,121 +236,337 @@ function splitIntoSentences(text: string): string[] {
   return parts.map((s) => s.trim()).filter((s) => s.length > 0);
 }
 
-function isSpeakerHeadingLine(line: string): string | null {
-  const unbolded = line.replace(/^\*\*|\*\*$/g, '').trim();
-  if (
-    unbolded.length >= 2 &&
-    unbolded.length <= 42 &&
-    /^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(unbolded) &&
-    /[A-ZÄÖÜ]{2}/.test(unbolded)
-  ) {
-    return unbolded;
-  }
-  return null;
+function isQuoteChar(ch: string): boolean {
+  return ch === '"' || ch === '“' || ch === '”' || ch === '„' || ch === '«' || ch === '»';
+}
+
+function startsWithOpeningQuote(line: string): boolean {
+  const t = line.trim();
+  return t.length > 0 && (t.startsWith('"') || t.startsWith('“') || t.startsWith('„') || t.startsWith('«'));
+}
+
+function endsWithClosingQuote(line: string): boolean {
+  const t = line.trim();
+  return t.length > 0 && (t.endsWith('"') || t.endsWith('”') || t.endsWith('“') || t.endsWith('»'));
 }
 
 /**
- * Parse screenplay-style scene text into ordered (speaker, text) segments.
- * Handles:
- *   CHARACTER NAME
- *   (optional delivery note)
- *   "Spoken dialogue line..."
- *
- * Also handles inline `CHARACTER NAME: "Dialogue"` and standard narration.
+ * Track whether double-quote dialogue is currently unclosed after scanning `line`.
+ * Handles straight `"` quotes as well as curly `“...”`, `„...”`, `«...»`.
  */
-function parseRoleBlocks(rawText: string): Array<{ speaker: string; text: string }> {
-  const lines = rawText.split(/\r?\n/);
-  const blocks: Array<{ speaker: string; text: string }> = [];
+function updateQuoteOpenState(prevOpen: boolean, line: string): boolean {
+  let open = prevOpen;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '„' || ch === '«') {
+      open = true;
+    } else if (ch === '”' || ch === '»') {
+      open = false;
+    } else if (ch === '“') {
+      // In German `„...“` closes a quote; in English `“...”` opens a quote
+      open = !open;
+    } else if (ch === '"') {
+      open = !open;
+    }
+  }
+  return open;
+}
 
+/**
+ * Detect screenplay speaker headings on their own line:
+ *   - `BRITTANY`
+ *   - `**BRITTANY**` / `### BRITTANY`
+ *   - `BRITTANY (CONT'D)` / `BRITTANY (quietly)` / `BRITTANY (V.O.)`
+ *   - `BRITTANY:`
+ *   - Title-case known entity name on its own line (e.g. `Brittany` / `Brittany (softly)` when matching an entity)
+ *
+ * Strictly rejects quoted dialogue (`"NO! STOP!"`), sentences with `!` or `?` or `,`,
+ * and overly long lines.
+ */
+export function isSpeakerHeadingLine(line: string, entities: Entity[] = []): string | null {
+  const raw = line.trim();
+  if (!raw || startsWithOpeningQuote(raw) || raw.startsWith('>') || raw.startsWith('(')) {
+    return null;
+  }
+
+  // Strip optional markdown heading/bold, trailing colon, and trailing inline parenthetical like (CONT'D)/(quietly)
+  let stripped = raw
+    .replace(/^#+\s*/, '')
+    .replace(/^\*+|\*+$/g, '')
+    .replace(/:\s*$/, '')
+    .replace(/^\*+|\*+$/g, '')
+    .replace(/\s*\([^)]{1,80}\)\s*$/, '')
+    .replace(/:\s*$/, '')
+    .replace(/^\*+|\*+$/g, '')
+    .trim();
+
+  if (!stripped || stripped.length < 2 || stripped.length > 42) return null;
+  if (/[!?,;"“”„«»]/.test(stripped)) return null;
+  const words = stripped.split(/\s+/);
+  if (words.length > 4) return null;
+
+  // 1) Classic ALL-CAPS screenplay heading (e.g. BRITTANY, DR. MILLER, AGENT 47)
+  if (/^[A-ZÄÖÜ][A-ZÄÖÜ0-9 .'-]+$/.test(stripped) && /[A-ZÄÖÜ]{2}/.test(stripped)) {
+    // Avoid mistaking single ALL-CAPS interjections/acronyms unless they match a character or aren't common non-names
+    if (/^(OK|OKAY|YES|NO|STOP|WAIT|HEY|WHAT|WHY|WHO|NOW|END|THE END)$/.test(stripped)) {
+      const lower = stripped.toLowerCase();
+      const matchesEntity = entities.some(
+        (e) => e.category === 'character' && e.name.toLowerCase() === lower
+      );
+      if (!matchesEntity) return null;
+    }
+    return stripped;
+  }
+
+  // 2) Title-case standalone character name matching a known character entity (e.g. `Brittany` or `Brittany (softly)`)
+  if (entities.length > 0 && /^[A-ZÄÖÜ][A-Za-zÄÖÜäöüß .'-]+$/.test(stripped)) {
+    const lower = stripped.toLowerCase();
+    const matched = entities.find(
+      (e) =>
+        e.category === 'character' &&
+        (e.name.toLowerCase() === lower || e.name.toLowerCase().split(/\s+/)[0] === lower)
+    );
+    if (matched) return matched.name;
+  }
+
+  return null;
+}
+
+export interface ParsedRoleBlock {
+  speaker: string;
+  text: string;
+  startChar: number;
+  endChar: number;
+}
+
+/**
+ * Robust stateful screenplay parser returning ordered `(speaker, text, startChar, endChar)` blocks.
+ *
+ * Correctly preserves the active character's voice across:
+ *   - Multi-paragraph speeches with blank lines inside open quotes (`"Para 1.\n\nPara 2."`)
+ *   - Consecutive quoted paragraphs from the same speaker (`"Para 1."\n\n"Para 2."`)
+ *   - Mid-speech parenthetical stage directions (`"Part 1."\n(she sighs)\n"Part 2."`)
+ *   - Inline heading notes (`BRITTANY (CONT'D)`, `BRITTANY (quietly)`, `**BRITTANY:**`)
+ *   - Inline colon dialogue (`Brittany: "Hello."` / `**Brittany:** "Hello."`)
+ */
+export function parseRoleBlocksWithSpans(
+  rawText: string,
+  entities: Entity[] = []
+): ParsedRoleBlock[] {
+  // Split into lines while tracking exact character offsets in rawText
+  const lineEntries: Array<{ raw: string; trimmed: string; start: number; end: number }> = [];
+  let pos = 0;
+  while (pos <= rawText.length) {
+    const nlIdx = rawText.indexOf('\n', pos);
+    const end = nlIdx === -1 ? rawText.length : nlIdx;
+    const rawLine = rawText.slice(pos, end).replace(/\r$/, '');
+    lineEntries.push({ raw: rawLine, trimmed: rawLine.trim(), start: pos, end });
+    if (nlIdx === -1) break;
+    pos = nlIdx + 1;
+  }
+
+  const blocks: ParsedRoleBlock[] = [];
   let i = 0;
   let narrationBuf: string[] = [];
+  let narrationStart = -1;
+  let narrationEnd = 0;
 
   const flushNarration = () => {
     const joined = cleanTextForSpeech(narrationBuf.join(' '));
-    if (joined) blocks.push({ speaker: 'Narrator', text: joined });
+    if (joined) {
+      blocks.push({
+        speaker: 'Narrator',
+        text: joined,
+        startChar: narrationStart >= 0 ? narrationStart : 0,
+        endChar: narrationEnd,
+      });
+    }
     narrationBuf = [];
+    narrationStart = -1;
   };
 
-  while (i < lines.length) {
-    const line = lines[i].trim();
+  // Track the most recent active dialogue speaker so consecutive quoted paragraphs
+  // (e.g. `"Para 1."\n\n"Para 2."` or `"Para 1."\n(sighs)\n"Para 2."`) stay in that character's voice!
+  let lastDialogueSpeaker: string | null = null;
+
+  const consumeSpeakerDialogue = (speaker: string, startLineIdx: number): number => {
+    let idx = startLineIdx;
+    let quoteOpen = false;
+    const dialogueParts: string[] = [];
+    let dlgStart = -1;
+    let dlgEnd = 0;
+
+    while (idx < lineEntries.length) {
+      const entry = lineEntries[idx];
+      const dl = entry.trimmed;
+
+      // Blank line:
+      if (!dl) {
+        // Peek ahead past any blank lines to see if this speaker's dialogue continues!
+        let peek = idx + 1;
+        while (peek < lineEntries.length && !lineEntries[peek].trimmed) peek++;
+        if (peek >= lineEntries.length) {
+          idx = peek;
+          break;
+        }
+        const nextLine = lineEntries[peek].trimmed;
+        if (nextLine.startsWith('>') || isSpeakerHeadingLine(nextLine, entities)) {
+          idx = peek;
+          break;
+        }
+        // Continue SAME speaker across blank line if:
+        //  (a) the opening quote is still unclosed (multi-paragraph quote `"Para 1.\n\nPara 2."`), OR
+        //  (b) the next line is a mid-speech parenthetical `(softly)` followed by a quote, OR
+        //  (c) the next line ALSO starts with an opening quote (`"Second paragraph."`)!
+        const nextIsParentheticalBeforeQuote =
+          /^\([^)]{1,140}\)$/.test(nextLine) &&
+          peek + 1 < lineEntries.length &&
+          startsWithOpeningQuote(lineEntries[peek + 1].trimmed);
+
+        if (quoteOpen || startsWithOpeningQuote(nextLine) || nextIsParentheticalBeforeQuote) {
+          idx = peek;
+          continue;
+        }
+        idx = peek;
+        break;
+      }
+
+      if (dl.startsWith('>')) break;
+      if (!quoteOpen && isSpeakerHeadingLine(dl, entities)) break;
+
+      // Skip standalone parenthetical delivery notes like `(quietly, amused)` without ending speaker turn
+      if (!quoteOpen && /^\([^)]{1,140}\)$/.test(dl)) {
+        idx++;
+        continue;
+      }
+
+      // If we ALREADY captured at least one complete quoted line and this next line is
+      // unquoted prose (not starting with a quote while quoteOpen is false), it's narration!
+      if (dialogueParts.length > 0 && !quoteOpen && !startsWithOpeningQuote(dl)) {
+        break;
+      }
+
+      if (dlgStart < 0) dlgStart = entry.start;
+      dlgEnd = entry.end;
+      dialogueParts.push(dl);
+      quoteOpen = updateQuoteOpenState(quoteOpen, dl);
+      idx++;
+    }
+
+    if (dialogueParts.length > 0) {
+      flushNarration();
+      const spoken = cleanTextForSpeech(
+        dialogueParts
+          .map((p) => p.replace(/^["„“«]+|["“”»]+$/g, '').trim())
+          .filter(Boolean)
+          .join(' ')
+      );
+      if (spoken) {
+        blocks.push({
+          speaker,
+          text: spoken,
+          startChar: dlgStart >= 0 ? dlgStart : lineEntries[startLineIdx]?.start ?? 0,
+          endChar: dlgEnd,
+        });
+        lastDialogueSpeaker = speaker;
+      }
+    }
+
+    return idx;
+  };
+
+  while (i < lineEntries.length) {
+    const entry = lineEntries[i];
+    const line = entry.trimmed;
+
     if (!line) {
       i++;
       continue;
     }
 
-    // Skip Quick-Mode echoed player prompt lines (`> **You:** ...`)
+    // Skip Quick-Mode echoed player prompt lines (`> **You:** ...`) and reset lastDialogueSpeaker
     if (line.startsWith('>')) {
+      flushNarration();
+      lastDialogueSpeaker = null;
       i++;
       continue;
     }
 
-    // Pattern 1: ALL-CAPS speaker heading on its own line (with or without **bold**)
-    const heading = isSpeakerHeadingLine(line);
-    if (heading && i + 1 < lines.length) {
-      let nextIdx = i + 1;
-      // Skip optional parenthetical delivery note e.g. "(quietly, amused)"
-      if (nextIdx < lines.length && /^\([^)]{1,140}\)$/.test(lines[nextIdx].trim())) {
-        nextIdx++;
-      }
-      const dialogueLines: string[] = [];
-      while (nextIdx < lines.length) {
-        const dl = lines[nextIdx].trim();
-        if (!dl || dl.startsWith('>')) break;
-        if (isSpeakerHeadingLine(dl)) break;
-        dialogueLines.push(dl);
-        nextIdx++;
-        if (dl.endsWith('"') || dl.endsWith('“') || dl.endsWith('”') || dl.endsWith('«')) break;
-      }
-
-      if (dialogueLines.length > 0) {
-        flushNarration();
-        const spoken = cleanTextForSpeech(
-          dialogueLines.join(' ').replace(/^["„“«]+|["„“»]+$/g, '')
-        );
-        if (spoken) {
-          blocks.push({ speaker: heading, text: spoken });
-        }
+    // Pattern 1: Speaker heading on its own line (`BRITTANY`, `BRITTANY (CONT'D)`, `**BRITTANY:**`, etc.)
+    const heading = isSpeakerHeadingLine(line, entities);
+    if (heading && i + 1 < lineEntries.length) {
+      const nextIdx = consumeSpeakerDialogue(heading, i + 1);
+      if (nextIdx > i + 1) {
         i = nextIdx;
         continue;
       }
     }
 
-    // Pattern 2: `Name: "Dialogue"` or `**Name:** "Dialogue"`
+    // Pattern 2: Inline `Name: "Dialogue"` or `**Name:** (emotion) "Dialogue"`
     const colonMatch = line.match(
-      /^(?:\*\*)?([A-ZÄÖÜ][A-Za-zÄÖÜäöüß .'-]{1,32})(?:\*\*)?:\s*(?:\([^)]{1,80}\)\s*)?["„“«]?(.+?)["“”»]?$/
+      /^(?:\*\*)?([A-ZÄÖÜ][A-Za-zÄÖÜäöüß .'-]{1,32})(?:\*\*)?:\s*(?:\([^)]{1,80}\)\s*)?["„“«](.+?)["“”»]?$/
     );
-    if (colonMatch && (line.includes('"') || line.includes('“') || line.includes('„') || line.startsWith('**'))) {
-      const spk = colonMatch[1].trim();
-      const spoken = cleanTextForSpeech(colonMatch[2].replace(/^["„“«]+|["„“»]+$/g, ''));
-      if (spk.toLowerCase() !== 'you' && spoken) {
+    if (colonMatch) {
+      const spk = normalizeSpeakerName(colonMatch[1]);
+      const spoken = cleanTextForSpeech(colonMatch[2].replace(/^["„“«]+|["“”»]+$/g, ''));
+      if (spk && spk.toLowerCase() !== 'you' && spoken) {
         flushNarration();
-        blocks.push({ speaker: spk, text: spoken });
+        blocks.push({
+          speaker: spk,
+          text: spoken,
+          startChar: entry.start,
+          endChar: entry.end,
+        });
+        lastDialogueSpeaker = spk;
         i++;
         continue;
       }
     }
 
-    narrationBuf.push(line);
+    // Pattern 3: Quoted continuation line right after a character spoke (no narrator prose in between)
+    if (lastDialogueSpeaker && startsWithOpeningQuote(line) && narrationBuf.length === 0) {
+      const nextIdx = consumeSpeakerDialogue(lastDialogueSpeaker, i);
+      if (nextIdx > i) {
+        i = nextIdx;
+        continue;
+      }
+    }
+
+    // Standard narration line — resets lastDialogueSpeaker unless it's a pure parenthetical
+    if (!/^\([^)]{1,140}\)$/.test(line)) {
+      lastDialogueSpeaker = null;
+      if (narrationStart < 0) narrationStart = entry.start;
+      narrationEnd = entry.end;
+      narrationBuf.push(line);
+    }
     i++;
   }
   flushNarration();
   return blocks;
 }
 
-function parseRoleSegments(
+export function parseRoleBlocks(
+  rawText: string,
+  entities: Entity[] = []
+): Array<{ speaker: string; text: string }> {
+  return parseRoleBlocksWithSpans(rawText, entities).map(({ speaker, text }) => ({ speaker, text }));
+}
+
+export function parseRoleSegments(
   rawText: string,
   narratorVoice: string,
   entities: Entity[] = []
 ): TTSSegment[] {
-  const blocks = parseRoleBlocks(rawText);
+  const blocks = parseRoleBlocks(rawText, entities);
+  const voiceCache = new Map<string, string>();
 
-  // Split each block into sentence-based chunks with an ultra-fast first chunk (~8+ words / 55c) for low TTFA
+  // Split each block into sentence-based chunks with an ultra-fast first chunk (~8+ words / 60c) for low TTFA
   const thresholds = [60, 180, 320];
   const segments: TTSSegment[] = [];
   let globalChunkIdx = 0;
 
   for (const block of blocks) {
-    const voice = resolveVoiceForSpeaker(block.speaker, narratorVoice, entities);
+    const voice = resolveVoiceForSpeaker(block.speaker, narratorVoice, entities, voiceCache);
     const sentences = splitIntoSentences(block.text);
     if (sentences.length === 0) continue;
 
@@ -341,25 +603,18 @@ function parseRoleSegments(
 /**
  * Extract only the SAFE, COMPLETED prefix of a live-streaming screenplay text
  * whose sentences/dialogue blocks will NOT change as more tokens arrive.
- * Returns `{ readyText, cursor }` where `cursor` is the character index into
- * `partialFullText` up to which text is safely committed.
  */
 function findSafeStreamingSplitIndex(
   partialFullText: string,
   fromCursor: number,
   minWordsForFirst: number,
-  alreadyDispatchedCount: number
+  alreadyDispatchedCount: number,
+  entities: Entity[] = []
 ): number {
   const slice = partialFullText.slice(fromCursor);
   if (!slice.trim()) return fromCursor;
 
-  // Never split inside an unclosed speaker heading + parenthetical without dialogue yet!
-  // Check paragraph / double-newline boundaries first (always complete screenplay beats!)
   let bestSplit = -1;
-
-  // Scan candidate split boundaries in order:
-  // 1) Double newline (`\n\n`) — complete dialogue block or narrator paragraph
-  // 2) Sentence-ending punctuation (`.`, `!`, `?`, `…`) optionally followed by closing quote `"`/`”` AND followed by whitespace/newline
   const boundaryRe = /(\n\s*\n)|([.!?…]["”»'’)]*(?=\s))/g;
   let match: RegExpExecArray | null;
 
@@ -367,34 +622,25 @@ function findSafeStreamingSplitIndex(
     const candidateEnd = match.index + match[0].length;
     const candidateText = slice.slice(0, candidateEnd);
 
-    // Don't cut right after an ALL-CAPS speaker heading or parenthetical `(quietly)` before its dialogue arrives!
+    // Don't cut right after a speaker heading or parenthetical `(quietly)` before its dialogue arrives!
     const trimmedLines = candidateText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const lastLine = trimmedLines[trimmedLines.length - 1] || '';
-    if (isSpeakerHeadingLine(lastLine) || /^\([^)]+\)$/.test(lastLine)) {
+    if (isSpeakerHeadingLine(lastLine, entities) || /^\([^)]+\)$/.test(lastLine)) {
       continue;
     }
 
-    // Check if an unclosed opening quote sits inside the candidate (keep dialogue quote intact unless `\n\n` ended it)
-    const quoteCount = (candidateText.match(/"/g) || []).length;
-    if (quoteCount % 2 === 1 && !match[1]) {
-      // Still inside a multi-sentence spoken quote: allow splitting on sentence boundary ONLY if >= 8 words
-      // so long speeches start playing early without waiting for the closing quote!
-      const wordsInCandidate = countWords(cleanTextForSpeech(candidateText.replace(/^[A-ZÄÖÜ0-9 .'-]+\n(?:\([^)]*\)\n)?/, '')));
-      if (wordsInCandidate < minWordsForFirst) continue;
-    }
+    // Count spoken words excluding any heading/parenthetical lines
+    const spokenLines = trimmedLines.filter(
+      (l) => !l.startsWith('>') && !isSpeakerHeadingLine(l, entities) && !/^\([^)]+\)$/.test(l)
+    );
+    const spokenWords = countWords(cleanTextForSpeech(spokenLines.join(' ')));
 
-    // Strip speaker heading & parentheticals when counting actual spoken words!
-    const blocks = parseRoleBlocks(candidateText);
-    const spokenWords = blocks.reduce((sum, b) => sum + countWords(b.text), 0);
-
-    // First chunk requires >= 8 words (or a full completed dialogue/paragraph block >= 5 words)
     const minRequired = alreadyDispatchedCount === 0
       ? (match[1] ? Math.min(minWordsForFirst, 6) : minWordsForFirst)
       : 10;
 
     if (spokenWords >= minRequired) {
       bestSplit = fromCursor + candidateEnd;
-      // For the very first chunk, fire IMMEDIATELY on the first boundary that hits >= 8 words!
       if (alreadyDispatchedCount === 0) break;
     }
   }
@@ -487,20 +733,18 @@ async function generateChunkTTSWithRetry(
   signal: AbortSignal
 ): Promise<TTSChunkResult> {
   const settings = useImageGenStore.getState();
-  const narratorVoice = settings.tts.voice || DEFAULT_NARRATOR_VOICE;
   const maxAttempts = 3;
   const backoffs = [650, 1600, 2800];
   let lastError = 'Unknown TTS error';
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    // On final retry attempt, sanitize tricky symbols and fall back to narrator voice if needed
+    // On final retry attempt, sanitize tricky symbols ONLY — NEVER swap the character's voice to Narrator!
     const useText = attempt === maxAttempts ? sanitizeTextForRetry(segment.text) || segment.text : segment.text;
-    const useVoice = attempt === maxAttempts ? narratorVoice : segment.voice;
     try {
       return await generateChunkTTSOnce(
         useText,
-        useVoice,
+        segment.voice,
         segment.speaker,
         settings.tts.instruction,
         index,
@@ -843,7 +1087,8 @@ export function createStreamingTTSSession(opts: {
   let cancelled = false;
   let finished = false;
   let textCursor = 0;
-  let activeSpeaker = 'Narrator'; // Carry active speaker across split sentences of a long dialogue block!
+  // Session-wide speaker→voice lock map so a character NEVER drifts voices mid-scene!
+  const sessionVoiceCache = new Map<string, string>();
 
   const scheduledSegments: TTSSegment[] = [];
   const results: Array<TTSChunkResult | null> = [];
@@ -940,33 +1185,60 @@ export function createStreamingTTSSession(opts: {
     }
   };
 
-  const enqueueTextChunk = (rawChunk: string) => {
-    if (cancelled || !rawChunk.trim()) return;
+  /**
+   * Dispatch a slice `[startPos, endPos)` of `fullTextSoFar` by resolving EVERY
+   * line's speaker from the FULL-TEXT screenplay parse of `fullTextSoFar` (from
+   * char 0!), guaranteeing 100% consistent speaker attribution across multi-paragraph
+   * quotes, blank lines, `(CONT'D)`, parentheticals, and mid-sentence splits!
+   */
+  const enqueueSliceWithFullContext = (fullTextSoFar: string, startPos: number, endPos: number) => {
+    if (cancelled || endPos <= startPos) return;
+    const rawSlice = fullTextSoFar.slice(startPos, endPos);
+    if (!rawSlice.trim()) return;
 
-    // Detect if chunk starts with a speaker heading, or continues an ongoing speaker's multi-sentence quote
-    const blocks = parseRoleBlocks(rawChunk);
+    // Parse the ENTIRE text from char 0 so every span knows its true speaker!
+    const fullBlocks = parseRoleBlocksWithSpans(fullTextSoFar, entities);
+
+    // Find which full-text blocks overlap `[startPos, endPos)` and extract only the
+    // exact slice portion belonging to each block!
     const segmentsToAdd: TTSSegment[] = [];
+    const overlapping = fullBlocks.filter((b) => b.endChar > startPos && b.startChar < endPos);
 
-    for (const block of blocks) {
-      let spk = block.speaker;
-      // If a continuation slice inside a spoken quote had no heading, carry over activeSpeaker!
-      if (spk === 'Narrator' && activeSpeaker !== 'Narrator' && !/^[A-ZÄÖÜ]{2}/.test(rawChunk.trim())) {
-        const startsOrEndsQuote = rawChunk.trim().endsWith('"') || rawChunk.trim().endsWith('”');
-        if (startsOrEndsQuote || !rawChunk.includes('\n\n')) {
-          spk = activeSpeaker;
-        }
-      }
-      activeSpeaker = spk;
-      const voice = resolveVoiceForSpeaker(spk, narratorVoice, entities);
-      const clean = cleanTextForSpeech(block.text);
-      if (clean.length > 0) {
-        segmentsToAdd.push({ text: clean, speaker: spk, voice });
-      }
-    }
+    if (overlapping.length > 0) {
+      for (const blk of overlapping) {
+        const subStart = Math.max(startPos, blk.startChar);
+        const subEnd = Math.min(endPos, blk.endChar);
+        if (subEnd <= subStart) continue;
+        const subRaw = fullTextSoFar.slice(subStart, subEnd);
+        // Strip any speaker heading / parenthetical lines inside this sub-slice cleanly
+        const cleanedLines = subRaw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(
+            (l) =>
+              l.length > 0 &&
+              !l.startsWith('>') &&
+              !isSpeakerHeadingLine(l, entities) &&
+              !/^\([^)]{1,140}\)$/.test(l)
+          )
+          .map((l) => {
+            // Strip inline `Name: ` prefix if Pattern 2 matched on this line
+            const cm = l.match(
+              /^(?:\*\*)?[A-ZÄÖÜ][A-Za-zÄÖÜäöüß .'-]{1,32}(?:\*\*)?:\s*(?:\([^)]{1,80}\)\s*)?["„“«](.+?)["“”»]?$/
+            );
+            const inner = cm ? cm[1] : l;
+            return inner.replace(/^["„“«]+|["“”»]+$/g, '').trim();
+          })
+          .filter(Boolean);
 
-    // Reset active speaker if this chunk ended a quoted dialogue block or paragraph
-    if (rawChunk.trim().endsWith('"') || rawChunk.trim().endsWith('”') || /\n\s*\n\s*$/.test(rawChunk)) {
-      activeSpeaker = 'Narrator';
+        const spoken = cleanTextForSpeech(cleanedLines.join(' '));
+        if (!spoken) continue;
+        const voice = resolveVoiceForSpeaker(blk.speaker, narratorVoice, entities, sessionVoiceCache);
+        segmentsToAdd.push({ text: spoken, speaker: blk.speaker, voice });
+      }
+    } else {
+      // Fallback if slice consisted purely of whitespace/headings/parentheticals
+      return;
     }
 
     if (segmentsToAdd.length === 0) return;
@@ -995,12 +1267,13 @@ export function createStreamingTTSSession(opts: {
           partialFullText,
           textCursor,
           minWordsFirst,
-          scheduledSegments.length
+          scheduledSegments.length,
+          entities
         );
         if (nextCursor <= textCursor) break;
-        const piece = partialFullText.slice(textCursor, nextCursor);
+        const startPos = textCursor;
         textCursor = nextCursor;
-        enqueueTextChunk(piece);
+        enqueueSliceWithFullContext(partialFullText, startPos, nextCursor);
       }
     },
 
@@ -1010,11 +1283,10 @@ export function createStreamingTTSSession(opts: {
 
       // Flush any remaining tail text (even short final lines < 8 words!)
       if (finalFullText && textCursor < finalFullText.length) {
-        const tail = finalFullText.slice(textCursor);
+        const startPos = textCursor;
         textCursor = finalFullText.length;
-        // Split long tail cleanly into multi-voice chunks if pushText hadn't been called before
         if (scheduledSegments.length === 0) {
-          const segs = parseRoleSegments(tail, narratorVoice, entities);
+          const segs = parseRoleSegments(finalFullText, narratorVoice, entities);
           if (segs.length > 0) opts.onStateChange?.('loading');
           for (const seg of segs) {
             const idx = scheduledSegments.length;
@@ -1024,7 +1296,7 @@ export function createStreamingTTSSession(opts: {
           }
           pumpWorkers();
         } else {
-          enqueueTextChunk(tail);
+          enqueueSliceWithFullContext(finalFullText, startPos, finalFullText.length);
         }
       }
 
