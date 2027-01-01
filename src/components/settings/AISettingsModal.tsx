@@ -103,6 +103,7 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   // changes take effect IMMEDIATELY on mobile APK and browser!
   const storeWriterProvider = useImageGenStore((s) => s.writer.provider);
   const storeWriterModel = useImageGenStore((s) => s.writer.model);
+  const storeMaxContextTokens = useImageGenStore((s) => s.writer.maxContextTokens);
   const storeImageProvider = useImageGenStore((s) => s.provider);
   const storeImageModel = useImageGenStore((s) => s.model);
   const storeDefaultImageStyle = useImageGenStore((s) => s.defaultImageStyle);
@@ -115,6 +116,7 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
 
   const [llmProvider, setLlmProvider] = useState<string>(storeWriterProvider || 'antigravity');
   const [llmModel, setLlmModel] = useState<string>(storeWriterModel || 'gemini-helium-medium');
+  const [maxContextTokens, setMaxContextTokens] = useState<number>(storeMaxContextTokens || 500_000);
   const [imageProvider, setImageProvider] = useState<string>(storeImageProvider || 'openrouter');
   const [imageModel, setImageModel] = useState<string>(storeImageModel || 'google/gemini-3.1-flash-lite-image');
   const [ttsProvider, setTtsProvider] = useState('openrouter');
@@ -206,6 +208,7 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
       updateWriter({
         provider: llmProvider as WriterProvider,
         model: llmModel,
+        maxContextTokens: Math.max(10_000, Math.min(2_000_000, Number(maxContextTokens) || 500_000)),
       });
       updateImageSettings({
         provider: imageProvider as ImageGenProvider,
@@ -716,6 +719,67 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                       className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white font-mono"
                     />
                   )}
+                </div>
+              </div>
+
+              {/* Story Context Token Budget Before Compression + Agentic Archive Search */}
+              <div className="pt-2 border-t border-white/10 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <label className="block text-xs font-medium text-gray-200">
+                      Max Story Context Before Compression
+                    </label>
+                    <p className="text-[11px] text-gray-400">
+                      Full verbatim game history &amp; profiles up to this limit; beyond it, older scenes auto-compress while staying 100% searchable via Agentic Archive Search.
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono text-purple-300 font-semibold">
+                    {maxContextTokens.toLocaleString()} tokens
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { label: '50K', value: 50_000 },
+                    { label: '100K', value: 100_000 },
+                    { label: '250K', value: 250_000 },
+                    { label: '500K (Default)', value: 500_000 },
+                    { label: '1M', value: 1_000_000 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => {
+                        setMaxContextTokens(preset.value);
+                        updateWriter({ maxContextTokens: preset.value });
+                        setSaveMsg(`Max story context before compression set to ${preset.value.toLocaleString()} tokens.`);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                        maxContextTokens === preset.value
+                          ? 'bg-purple-600/80 border-purple-400/60 text-white'
+                          : 'bg-editor-surface border-editor-border text-gray-300 hover:bg-white/10'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={10000}
+                    max={2000000}
+                    step={10000}
+                    value={maxContextTokens}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (!Number.isNaN(val)) {
+                        setMaxContextTokens(val);
+                        if (val >= 10_000 && val <= 2_000_000) {
+                          updateWriter({ maxContextTokens: val });
+                        }
+                      }
+                    }}
+                    className="w-28 bg-editor-surface border border-editor-border rounded-lg px-2 py-1 text-xs text-white font-mono"
+                    title="Custom max context tokens (10,000 – 2,000,000)"
+                  />
                 </div>
               </div>
             </section>

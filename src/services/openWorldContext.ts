@@ -58,6 +58,13 @@ export interface OpenWorldContext {
   userMessage: string;
   /** Estimated token count for the user message */
   estimatedTokens: number;
+  /** User-configured token budget before compression */
+  maxTokens: number;
+  /** True when older scenes or non-scene entity profiles were compressed to fit maxTokens */
+  compressed: boolean;
+  /** Complete verbatim archive of ALL scenes + ALL entity profiles & state histories
+   *  for agentic search (grep_search / read_file) when compressed or very long. */
+  storyArchive?: string;
   /** Which entities had full profiles included */
   fullProfileEntityIds: string[];
   /** How many scenes were included in full vs summarized */
@@ -737,8 +744,10 @@ export function buildOpenWorldContext(
   // ── Phase 2: Check budget and compress if needed ──────────────────
 
   const totalTokens = sections.reduce((sum, s) => sum + estimateTokens(s.text), 0);
+  let compressed = false;
 
   if (totalTokens > maxTokens) {
+    compressed = true;
     console.log(`[OpenWorld] Over budget: ~${totalTokens} tokens > ${maxTokens} limit. Compressing...`);
 
     // Compression step 1: Drop full profiles of entities NOT in the current scene
@@ -797,7 +806,7 @@ export function buildOpenWorldContext(
     }
   }
 
-  // ── Phase 3: Assemble final user message ──────────────────────────
+  // ── Phase 3: Assemble final user message & optional full verbatim archive ──
 
   // Sort by order field
   sections.sort((a, b) => a.order - b.order);
@@ -808,12 +817,44 @@ export function buildOpenWorldContext(
   if (userMessage.length > MAX_MESSAGE_CHARS) {
     console.warn(`[OpenWorld] User message too long (${userMessage.length} chars), truncating`);
     userMessage = userMessage.slice(0, MAX_MESSAGE_CHARS) + '\n\n[Context truncated for length]';
+    compressed = true;
+  }
+
+  // Build COMPLETE verbatim archive whenever compression triggered OR whenever
+  // the prompt is large enough (> 150 KB) that agentic archive search may be
+  // mounted by the backend (e.g. Antigravity CLI).
+  let storyArchive: string | undefined;
+  if (compressed || (systemPrompt.length + userMessage.length) > 150_000) {
+    const archiveParts: string[] = [
+      `# COMPLETE VERBATIM STORY ARCHIVE — "${project.info.title}"`,
+      `Total Scenes on Branch: ${path.length} | Total Entities: ${allEntities.length}`,
+      '',
+    ];
+    if (notes.trim()) {
+      archiveParts.push(`## STORY DESIGNER NOTES\n${notes.trim()}`, '');
+    }
+    archiveParts.push(`## CURRENT VARIABLES\n${formatVariables(session)}`, '');
+    if (allEntities.length > 0) {
+      archiveParts.push(
+        `## ALL ENTITY PROFILES & FULL STATE HISTORIES (${allEntities.length})`,
+        ...allEntities.map(formatEntityFull),
+        ''
+      );
+    }
+    if (path.length > 0) {
+      archiveParts.push(
+        `## COMPLETE VERBATIM SCENE TIMELINE (${path.length} SCENES)`,
+        ...path.map((s, i) => `=== SCENE ${i + 1}/${path.length} [${s.nodeId}]: "${s.label}" ===\n${formatPathStep(s, i, true, entityNameMap)}`),
+        ''
+      );
+    }
+    storyArchive = archiveParts.join('\n');
   }
 
   const estimatedTokensFinal = estimateTokens(userMessage);
 
   console.log(
-    `[OpenWorld] Context: ~${estimatedTokensFinal} tokens / ${maxTokens} budget, ` +
+    `[OpenWorld] Context: ~${estimatedTokensFinal} tokens / ${maxTokens} budget${compressed ? ' (COMPRESSED + archive)' : ''}, ` +
     `${fullProfileEntityIds.length}/${allEntities.length} full entity profiles, ` +
     `${fullCount} full + ${summaryCount} summarized scenes`
   );
@@ -822,6 +863,9 @@ export function buildOpenWorldContext(
     systemPrompt,
     userMessage,
     estimatedTokens: estimatedTokensFinal,
+    maxTokens,
+    compressed,
+    storyArchive,
     fullProfileEntityIds,
     pathStats: { full: fullCount, summarized: summaryCount },
   };

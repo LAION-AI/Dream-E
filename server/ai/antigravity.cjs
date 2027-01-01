@@ -95,9 +95,19 @@ async function agyCatalog({ force = false } = {}) {
   return cachedCatalog;
 }
 
-function runAgyProcess(args, { cwd, timeoutMs = 240_000, signal = null, onLine = null } = {}) {
+function runAgyProcess(args, { cwd, timeoutMs = 240_000, signal = null, onLine = null, stdinText = null } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(AGY_BIN, args, { cwd, env: agyEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+    const useStdin = typeof stdinText === 'string';
+    const child = spawn(AGY_BIN, args, {
+      cwd,
+      env: agyEnv(),
+      stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+    if (useStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.write(stdinText, 'utf8');
+      child.stdin.end();
+    }
     const out = [];
     const err = [];
     let lineBuf = '';
@@ -180,7 +190,10 @@ function parseAgyJsonOutput(stdout) {
   return JSON.parse(String(stdout).trim());
 }
 
-function buildPromptFromMessages(messages, { requireJson = false, stagedImagePaths = [] } = {}) {
+function buildPromptFromMessages(
+  messages,
+  { requireJson = false, stagedImagePaths = [], archivePath = null } = {}
+) {
   const parts = [];
   for (const m of messages || []) {
     const role = String(m.role || 'user').toUpperCase();
@@ -193,6 +206,16 @@ function buildPromptFromMessages(messages, { requireJson = false, stagedImagePat
     parts.push(`<<<${role}>>>\n${text}\n<<<END_${role}>>>`);
   }
 
+  if (archivePath) {
+    parts.push(
+      `<<<STORY_ARCHIVE_SEARCH>>>\n`
+      + `The COMPLETE, UNTRUNCATED verbatim archive of ALL scenes and ALL character/entity profiles & state histories is stored at:\n`
+      + `  ${archivePath}\n`
+      + `Whenever you need to verify ANY past detail, quote, promise, relationship, object, or continuity fact from earlier scenes that were compressed or omitted above, USE \`grep_search\` or \`read_file\` on ${archivePath} BEFORE writing your final response so you make ZERO continuity errors!\n`
+      + `<<<END_STORY_ARCHIVE_SEARCH>>>`
+    );
+  }
+
   if (stagedImagePaths.length > 0) {
     const list = stagedImagePaths.map((it) => `- ${it.label}: ${it.filePath}`).join('\n');
     parts.push(
@@ -201,11 +224,16 @@ function buildPromptFromMessages(messages, { requireJson = false, stagedImagePat
     );
   }
 
+  const allowedToolTargets = [
+    archivePath ? `grep_search / read_file on ${archivePath}` : '',
+    stagedImagePaths.length > 0 ? 'read_file on the explicitly listed attached image(s)' : '',
+  ].filter(Boolean);
+
   parts.push(
     '<<<HOST_EXECUTION_RULE>>>\n'
     + 'You are acting strictly as the storytelling backend model for Dream-E. '
-    + (stagedImagePaths.length > 0
-      ? 'Only read the explicitly listed image file(s) above if needed; do NOT run shell commands or inspect any other files. '
+    + (allowedToolTargets.length > 0
+      ? `You may ONLY use ${allowedToolTargets.join(' and ')}; do NOT run shell commands or inspect any other files. `
       : 'Do NOT call any tools, do NOT run shell commands, do NOT read or write any files. ')
     + (requireJson
       ? 'Your ENTIRE final reply MUST be ONE valid JSON object (no markdown fences, no commentary before or after the JSON object).'
@@ -216,9 +244,57 @@ function buildPromptFromMessages(messages, { requireJson = false, stagedImagePat
 }
 
 /**
+ * Safely fit a prompt inside agy's ~191KB single-message stdin window WITHOUT
+ * ever losing <<<SYSTEM>>>, entity summaries, current scene, player action, or
+ * writer instructions! Any trimmed middle portion of [STORY TIMELINE] remains
+ * 100% verbatim and searchable via grep_search/read_file in story_archive.md.
+ */
+function fitPromptToAgyStdinWindow(prompt, archivePath, maxBytes = 176_000) {
+  if (Buffer.byteLength(prompt, 'utf8') <= maxBytes) return prompt;
+
+  const timelineMarker = '[STORY TIMELINE]';
+  const currentSceneMarker = '\n\n[CURRENT SCENE:';
+  const tlIdx = prompt.indexOf(timelineMarker);
+  const csIdx = prompt.indexOf(currentSceneMarker, tlIdx >= 0 ? tlIdx : 0);
+
+  if (tlIdx >= 0 && csIdx > tlIdx) {
+    const head = prompt.slice(0, tlIdx);
+    const tail = prompt.slice(csIdx);
+    const timelineBody = prompt.slice(tlIdx, csIdx);
+    const notice =
+      `${timelineMarker}\n[Earlier scenes moved to ${archivePath} to fit direct window — ` +
+      `use grep_search or read_file on ${archivePath} whenever you need to verify any earlier scene, quote, or detail!]\n\n` +
+      `[MOST RECENT SCENES — COMPLETE VERBATIM]\n`;
+    const budgetForRecent = Math.max(
+      12_000,
+      maxBytes - Buffer.byteLength(head + notice + tail, 'utf8') - 1024
+    );
+    // Keep the MOST RECENT scenes verbatim from the tail of timelineBody!
+    let recentSlice = timelineBody.slice(-budgetForRecent);
+    const cleanSceneStart = recentSlice.indexOf('--- Scene ');
+    if (cleanSceneStart > 0 && cleanSceneStart < recentSlice.length - 1000) {
+      recentSlice = recentSlice.slice(cleanSceneStart);
+    }
+    const fitted = head + notice + recentSlice + tail;
+    if (Buffer.byteLength(fitted, 'utf8') <= maxBytes) return fitted;
+  }
+
+  // Fallback for unusually huge non-timeline prompts: preserve head (system) + tail (current scene + action + rules)
+  const keepHead = Math.floor(maxBytes * 0.35);
+  const keepTail = Math.floor(maxBytes * 0.60);
+  return (
+    prompt.slice(0, keepHead) +
+    `\n\n[...middle context moved to ${archivePath} — use grep_search / read_file on ${archivePath} to look up any detail...]\n\n` +
+    prompt.slice(-keepTail)
+  );
+}
+
+/**
  * Call an Antigravity LLM (Helium / Hydrogen / Carbon / Neon) via `agy`.
- * Uses `--output-format stream-json` + warm shared server for live token
- * streaming (`onDelta`) and lower startup overhead (zero quality loss!).
+ * Uses `--input-format text --output-format stream-json` over stdin (up to ~176KB
+ * direct verbatim window with zero argv limits or read_file truncation!) plus
+ * optional agentic search over `story_archive.md` when a story is compressed or
+ * exceeds the direct window.
  */
 async function agyChat(
   messages,
@@ -226,9 +302,11 @@ async function agyChat(
     model = 'gemini-helium-medium',
     requireJson = false,
     attachedImages = [],
+    storyArchive = null,
     timeoutMs = 180_000,
     signal = null,
     onDelta = null,
+    onReset = null,
   } = {}
 ) {
   if (!agyAvailable()) {
@@ -250,25 +328,36 @@ async function agyChat(
       stagedImagePaths.push({ label, filePath });
     }
 
-    const prompt = buildPromptFromMessages(messages, { requireJson, stagedImagePaths });
-    const needsTools = stagedImagePaths.length > 0 || Buffer.byteLength(prompt, 'utf8') >= 100_000;
+    // Check raw prompt size first; mount story_archive.md whenever the client
+    // compressed older scenes OR the raw prompt exceeds agy's ~176KB direct stdin window!
+    const rawPromptCheck = buildPromptFromMessages(messages, { requireJson, stagedImagePaths });
+    const rawBytes = Buffer.byteLength(rawPromptCheck, 'utf8');
+    let archivePath = null;
+    if (storyArchive || rawBytes > 176_000) {
+      archivePath = path.join(sandboxDir, 'story_archive.md');
+      const archiveContent = storyArchive || rawPromptCheck;
+      fs.writeFileSync(archivePath, archiveContent, 'utf8');
+      console.log(
+        `[antigravity:archive] Mounted story_archive.md (${Math.round(Buffer.byteLength(archiveContent, 'utf8') / 1024)}KB) for agentic search (rawPrompt=${Math.round(rawBytes / 1024)}KB)`
+      );
+    }
+
+    let prompt = buildPromptFromMessages(messages, { requireJson, stagedImagePaths, archivePath });
+    if (Buffer.byteLength(prompt, 'utf8') > 176_000 && archivePath) {
+      prompt = fitPromptToAgyStdinWindow(prompt, archivePath, 176_000);
+    }
+    const needsTools = stagedImagePaths.length > 0 || Boolean(archivePath);
 
     const buildArgs = (useNoServer) => {
-      const args = ['--model', model, '--output-format', 'stream-json', '--disable-slash-commands'];
+      const args = [
+        '--model', model,
+        '--input-format', 'text',
+        '--output-format', 'stream-json',
+        '--disable-slash-commands',
+      ];
       if (useNoServer) args.push('--no-server');
-      if (!needsTools) {
-        args.push(`-p=${prompt}`);
-      } else {
+      if (needsTools) {
         args.push('--dangerously-skip-permissions');
-        if (Buffer.byteLength(prompt, 'utf8') < 100_000) {
-          args.push(`-p=${prompt}`);
-        } else {
-          const promptFile = path.join(sandboxDir, 'prompt.txt');
-          fs.writeFileSync(promptFile, prompt, 'utf8');
-          args.push(
-            `-p=Read the full prompt stored at ${promptFile} using read_file, then respond directly following its <<<SYSTEM>>> instructions and output format.`
-          );
-        }
       }
       return args;
     };
@@ -283,7 +372,14 @@ async function agyChat(
       const handleStreamLine = (line) => {
         try {
           const ev = JSON.parse(line);
-          if (ev.event === 'step_update' && ev.step_update?.step_type === 'agent_response') {
+          if (ev.event === 'step_update' && ev.step_update?.step_type === 'tool') {
+            // If the agent invoked grep_search / read_file on story_archive.md after
+            // emitting any pre-tool text, clear the client buffer before the final answer!
+            if (streamedText.length > 0) {
+              streamedText = '';
+              if (onReset) onReset();
+            }
+          } else if (ev.event === 'step_update' && ev.step_update?.step_type === 'agent_response') {
             const delta = ev.step_update.text_delta;
             if (typeof delta === 'string' && delta.length > 0) {
               if (firstTokenMs === null) firstTokenMs = Date.now() - started;
@@ -304,6 +400,7 @@ async function agyChat(
           timeoutMs,
           signal,
           onLine: handleStreamLine,
+          stdinText: prompt,
         });
 
         const data = finalResultObj || parseAgyJsonOutput(stdout);

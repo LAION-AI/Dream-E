@@ -663,7 +663,8 @@ async function streamOpenWorldResponse(
   entityRefImages: Array<{ entityId: string; entityName: string; base64: string }> = [],
   userUploadedImages: Array<{ base64: string; label: string }> = [],
   extractField?: string,
-  onFieldComplete?: (completedText: string) => void
+  onFieldComplete?: (completedText: string) => void,
+  storyArchive?: string
 ): Promise<string> {
   // Use the server-side /api/v2/ai/open-world endpoint, forwarding the player's
   // selected Story Writer provider & model so switching models in Settings
@@ -680,6 +681,7 @@ async function streamOpenWorldResponse(
       providerOverride: writerCfg.provider || undefined,
       modelOverride: writerCfg.model || undefined,
       apiKeyOverride: writerCfg.apiKey?.trim() || undefined,
+      storyArchive: storyArchive || undefined,
     }),
     signal,
   });
@@ -714,6 +716,10 @@ async function streamOpenWorldResponse(
       }
       if (parsed.type === 'meta' && parsed.model) {
         console.log(`[OpenWorld] Server confirmed model: ${parsed.provider || 'default'}/${parsed.model}`);
+      } else if (parsed.type === 'reset') {
+        // Backend completed an agentic archive search step and is now streaming the final JSON
+        fullText = '';
+        lastExtracted = '';
       } else if (parsed.type === 'text') {
         fullText += parsed.text;
         if (extractField) {
@@ -785,9 +791,16 @@ export function generateOpenWorldScene(
         `${context.fullProfileEntityIds.length} full profiles, ` +
         `path: ${context.pathStats.full} full + ${context.pathStats.summarized} summarized scenes`
       );
+      const tokK = Math.max(1, Math.round(context.estimatedTokens / 1000));
+      const maxK = Math.max(1, Math.round(context.maxTokens / 1000));
+      const archiveTag = context.compressed
+        ? ` · ${context.pathStats.summarized} compressed + archive search`
+        : context.storyArchive
+          ? ` · full + archive search`
+          : ` · ${context.pathStats.full} full scenes`;
       onStatus({
         phase: 'building_context',
-        detail: `Context built (${contextMs}ms, ~${context.estimatedTokens} tokens, ${context.fullProfileEntityIds.length} profiles)`,
+        detail: `Context (~${tokK}K/${maxK}K tok, ${context.fullProfileEntityIds.length} profiles${archiveTag})`,
       });
 
       // ── Step 1.5: SKIPPED — portrait generation moved to post-text phase ──
@@ -872,7 +885,8 @@ export function generateOpenWorldScene(
             writerRefImages,
             userUploadedImages || [],
             'sceneText',
-            onSceneTextComplete
+            onSceneTextComplete,
+            context.storyArchive
           );
           streamError = null;
           break; // Success
@@ -1408,40 +1422,28 @@ export async function generateQuickReply(
   },
   storytellerChatExchange?: Array<{ role: string; content: string }>
 ): Promise<QuickReplyResult> {
-  const currentNode = project.nodes.find((n) => n.id === session.currentNodeId);
-  const nodeData = (currentNode?.data || {}) as Record<string, unknown>;
-  const linkedIds = new Set<string>([
-    ...((nodeData.linkedCharacters as string[]) || []),
-    ...((nodeData.linkedLocations as string[]) || []),
-    ...((nodeData.linkedObjects as string[]) || []),
-  ]);
-
-  const entities = project.entities || [];
-  const presentEntities = entities.filter(
-    (e) => linkedIds.has(e.id) || e.isPlayerCharacter
+  // Build FULL continuity context (complete story history, all character profiles,
+  // state histories, variables, notes, compression + agentic archive search!) so
+  // Quick Mode ("next part of a scene") NEVER loses continuity with earlier scenes!
+  const fullContext = buildOpenWorldContext(
+    project,
+    session,
+    userMessage,
+    undefined,
+    storytellerChatExchange
   );
-  const entityBrief = (presentEntities.length > 0 ? presentEntities : entities.slice(0, 8))
-    .map((e) => {
-      const prof = e.profile ? JSON.stringify(e.profile).slice(0, 260) : '';
-      return `- ${e.name} (${e.isPlayerCharacter ? 'PLAYER CHARACTER' : e.category}): ${(e.summary || e.description || '').slice(0, 260)} ${prof}`;
-    })
-    .join('\n');
 
-  const stBlock =
-    storytellerChatExchange && storytellerChatExchange.length > 0
-      ? `[STORYTELLER CHAT — between scenes (incorporate these player insights/direction naturally)]:\n` +
-        storytellerChatExchange
-          .map((m) => `  ${m.role === 'user' ? 'Player' : 'Storyteller'}: ${m.content}`)
-          .join('\n')
-      : '';
+  // Strip the full-scene [INSTRUCTION] tail and append the Quick In-Scene Reply tail
+  // alongside the latest live currentStoryText (which may already include earlier Quick Mode turns).
+  const instrIdx = fullContext.userMessage.lastIndexOf('\n\n[INSTRUCTION]\n');
+  const baseHistoryAndProfiles =
+    instrIdx >= 0 ? fullContext.userMessage.slice(0, instrIdx) : fullContext.userMessage;
 
   const promptBody = [
-    `[CURRENT SCENE LABEL]: ${currentNode?.label || 'Current Scene'}`,
-    entityBrief ? `[PRESENT CHARACTERS & CONTEXT]:\n${entityBrief}` : '',
-    `[CURRENT SCENE TEXT SO FAR]:\n${currentStoryText.slice(-3500)}`,
-    stBlock,
-    `[PLAYER QUICK ACTION / QUESTION (stay in this scene)]:\n${userMessage}`,
-    `Respond ONLY with the JSON object containing hiddenAntiClicheReasoning, replyText, and choices (in that exact key order so replyText streams live).`,
+    baseHistoryAndProfiles,
+    `[LATEST LIVE TEXT OF CURRENT SCENE (including any in-scene quick exchanges so far)]:\n${currentStoryText}`,
+    `[PLAYER QUICK IN-SCENE ACTION / QUESTION (stay in this exact scene — do NOT change location or skip time)]:\n${userMessage}`,
+    `Respond ONLY with the JSON object containing hiddenAntiClicheReasoning, replyText, and choices (in that exact key order so replyText streams live). Respect ALL established continuity from the complete story history and entity profiles above.`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1456,7 +1458,8 @@ export async function generateQuickReply(
     [],
     [],
     'replyText',
-    callbacks?.onReplyTextComplete
+    callbacks?.onReplyTextComplete,
+    fullContext.storyArchive
   );
 
   let jsonStr = raw.trim();

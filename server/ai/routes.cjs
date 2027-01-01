@@ -818,6 +818,7 @@ router.post('/open-world', async (req, res) => {
       providerOverride,
       modelOverride,
       apiKeyOverride,
+      storyArchive,
     } = req.body || {};
 
     const provider = (providerOverride && String(providerOverride).trim()) || rt.llmProvider;
@@ -864,7 +865,13 @@ router.post('/open-world', async (req, res) => {
           model: model || 'gemini-helium-medium',
           requireJson: true,
           attachedImages: userUploadedImages || [],
+          storyArchive: typeof storyArchive === 'string' && storyArchive.length > 0 ? storyArchive : null,
           signal: abortController.signal,
+          onReset: () => {
+            if (!aborted && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify({ type: 'reset' })}\n\n`);
+            }
+          },
           onDelta: (delta) => {
             if (!aborted && !res.writableEnded) {
               res.write(`data: ${JSON.stringify({ type: 'text', text: delta })}\n\n`);
