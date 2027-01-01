@@ -142,7 +142,7 @@ function resolveRuntimeConfig(db) {
 
   const asrProvider = cfg.asr_provider || process.env.DREAME_ASR_PROVIDER || (openrouterKey ? 'openrouter' : 'gemini');
   const asrModel = cfg.asr_model || process.env.DREAME_ASR_MODEL || (
-    asrProvider === 'openrouter' ? 'google/gemini-3.1-flash-lite' : 'gemini-2.5-flash-lite'
+    asrProvider === 'openrouter' ? 'x-ai/grok-stt-2.0' : 'gemini-2.5-flash-lite'
   );
   const asrApiKey = cfg.asr_api_key || (asrProvider === 'openrouter' ? openrouterKey : geminiKey);
 
@@ -817,10 +817,13 @@ router.post('/open-world', async (req, res) => {
       userUploadedImages,
       providerOverride,
       modelOverride,
+      apiKeyOverride,
     } = req.body || {};
 
-    const provider = providerOverride || rt.llmProvider;
-    const model = modelOverride || rt.llmModel;
+    const provider = (providerOverride && String(providerOverride).trim()) || rt.llmProvider;
+    const model = (modelOverride && String(modelOverride).trim()) || rt.llmModel;
+    const customApiKey = apiKeyOverride && String(apiKeyOverride).trim() ? String(apiKeyOverride).trim() : '';
+    console.log(`[AI:open-world] Generating via ${provider}/${model}`);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -832,6 +835,9 @@ router.post('/open-world', async (req, res) => {
       res.end();
       return;
     }
+
+    // Inform client of the exact resolved backend provider & model immediately
+    res.write(`data: ${JSON.stringify({ type: 'meta', provider, model })}\n\n`);
 
     let aborted = false;
     const abortController = new AbortController();
@@ -876,7 +882,7 @@ router.post('/open-world', async (req, res) => {
       }
 
     } else if (provider === 'gemini' || provider === 'hyprlab') {
-      const apiKey = provider === 'gemini' ? (rt.geminiKey || rt.llmApiKey) : rt.llmApiKey;
+      const apiKey = customApiKey || (provider === 'gemini' ? (rt.geminiKey || rt.llmApiKey) : rt.llmApiKey);
       if (!apiKey) {
         res.write(`data: ${JSON.stringify({ type: 'error', error: `No API key configured for ${provider}.` })}\n\n`);
         res.end();
@@ -955,7 +961,7 @@ router.post('/open-world', async (req, res) => {
     } else {
       // OpenRouter or OpenAI-compatible SSE
       const isOR = provider === 'openrouter';
-      const apiKey = isOR ? (rt.openrouterKey || rt.llmApiKey) : rt.llmApiKey;
+      const apiKey = customApiKey || (isOR ? (rt.openrouterKey || rt.llmApiKey) : rt.llmApiKey);
       if (!apiKey) {
         res.write(`data: ${JSON.stringify({ type: 'error', error: `No API key configured for ${provider}.` })}\n\n`);
         res.end();
@@ -1072,15 +1078,17 @@ async function handleChatStream(req, res, historyMap) {
 
     const db = await getDb();
     const rt = resolveRuntimeConfig(db);
-    const provider = rt.llmProvider;
-    const model = rt.llmModel;
+    const { message, systemPrompt, gameContext, history, providerOverride, modelOverride, apiKeyOverride } = req.body || {};
+    const provider = (providerOverride && String(providerOverride).trim()) || rt.llmProvider;
+    const model = (modelOverride && String(modelOverride).trim()) || rt.llmModel;
+    const customApiKey = apiKeyOverride && String(apiKeyOverride).trim() ? String(apiKeyOverride).trim() : '';
+    console.log(`[AI:chat] Streaming via ${provider}/${model}`);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
 
-    const { message, systemPrompt, gameContext, history } = req.body || {};
     if (!message) {
       res.write(`data: ${JSON.stringify({ type: 'error', error: 'Message is required.' })}\n\n`);
       res.end();
@@ -1138,7 +1146,7 @@ async function handleChatStream(req, res, historyMap) {
         res.write(`data: ${JSON.stringify({ type: 'text', text: assistantResponse })}\n\n`);
       }
     } else if (provider === 'gemini' || provider === 'hyprlab') {
-      const apiKey = provider === 'gemini' ? (rt.geminiKey || rt.llmApiKey) : rt.llmApiKey;
+      const apiKey = customApiKey || (provider === 'gemini' ? (rt.geminiKey || rt.llmApiKey) : rt.llmApiKey);
       if (!apiKey) {
         res.write(`data: ${JSON.stringify({ type: 'error', error: 'LLM API key not configured.' })}\n\n`);
         res.end();
@@ -1188,7 +1196,7 @@ async function handleChatStream(req, res, historyMap) {
       }
     } else {
       const isOR = provider === 'openrouter';
-      const apiKey = isOR ? (rt.openrouterKey || rt.llmApiKey) : rt.llmApiKey;
+      const apiKey = customApiKey || (isOR ? (rt.openrouterKey || rt.llmApiKey) : rt.llmApiKey);
       if (!apiKey) {
         res.write(`data: ${JSON.stringify({ type: 'error', error: 'LLM API key not configured.' })}\n\n`);
         res.end();
@@ -1262,8 +1270,9 @@ router.post('/chat-reset', (req, res) => {
 
 // ---------------------------------------------------------------------------
 // POST /transcribe-audio — Speech-to-Text (ASR)
-//   Default: OpenRouter `google/gemini-3.1-flash-lite` (with ffmpeg → WAV)
-//   Fallback: Direct Google Gemini API
+//   Default: OpenRouter `x-ai/grok-stt-2.0` (~500ms, via /audio/transcriptions)
+//   Also supports multimodal OpenRouter models (Gemini Flash Lite, GPT Audio)
+//   & Direct Google Gemini API, with optional per-request provider/model/key override
 // ---------------------------------------------------------------------------
 
 router.post('/transcribe-audio', async (req, res) => {
@@ -1272,7 +1281,13 @@ router.post('/transcribe-audio', async (req, res) => {
     const db = await getDb();
     const rt = resolveRuntimeConfig(db);
 
-    const { audioData, mimeType = 'audio/webm' } = req.body || {};
+    const {
+      audioData,
+      mimeType = 'audio/webm',
+      providerOverride,
+      modelOverride,
+      apiKeyOverride,
+    } = req.body || {};
     if (!audioData) {
       return res.status(400).json({ error: 'No audio data provided' });
     }
@@ -1282,57 +1297,83 @@ router.post('/transcribe-audio', async (req, res) => {
       return res.status(400).json({ error: 'Audio recording too short' });
     }
 
-    const asrProvider = rt.asrProvider;
-    const asrModel = rt.asrModel;
+    const asrProvider = (providerOverride && String(providerOverride).trim()) || rt.asrProvider;
+    const asrModel = (modelOverride && String(modelOverride).trim()) || rt.asrModel;
+    const customKey = apiKeyOverride && String(apiKeyOverride).trim() ? String(apiKeyOverride).trim() : '';
     let transcript = '';
 
-    console.log(`[AI:asr] Transcribing ${(audioBytes / 1024).toFixed(1)}KB (${mimeType}) via ${asrProvider}/${asrModel}`);
+    console.log(`[AI:asr] Transcribing ${(audioBytes / 1024).toFixed(1)}KB (${mimeType}) via ${asrProvider}/${asrModel}${customKey ? ' (custom key)' : ''}`);
 
     if (asrProvider === 'openrouter') {
-      const key = rt.openrouterKey || rt.asrApiKey;
+      const key = customKey || rt.openrouterKey || rt.asrApiKey;
       if (!key) {
         return res.status(503).json({ error: 'OpenRouter API key not configured for ASR.' });
       }
       const { base64: wavB64, format } = await transcodeToWavBase64(audioData, mimeType);
-      const orModel = asrModel.includes('/') ? asrModel : 'google/gemini-3.1-flash-lite';
+      const orModel = asrModel.includes('/') ? asrModel : 'x-ai/grok-stt-2.0';
+      const useDedicatedSttEndpoint = /grok-stt|whisper|transcribe/i.test(orModel);
 
-      const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${key}`,
-          'HTTP-Referer': 'https://dream-e.local',
-          'X-Title': 'Dream-E',
-        },
-        body: JSON.stringify({
-          model: orModel,
-          temperature: 0,
-          max_tokens: 2048,
-          messages: [{
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: 'Transcribe exactly what is spoken in this audio recording in its original spoken language. Output ONLY the exact transcribed text with no commentary, labels, or quotes. If no speech is audible, output: [no speech detected]',
-              },
-              {
-                type: 'input_audio',
-                input_audio: { data: wavB64, format },
-              },
-            ],
-          }],
-        }),
-      });
+      if (useDedicatedSttEndpoint) {
+        // Dedicated fast STT endpoint on OpenRouter (e.g. x-ai/grok-stt-2.0)
+        const orRes = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${key}`,
+            'HTTP-Referer': 'https://dream-e.local',
+            'X-Title': 'Dream-E',
+          },
+          body: JSON.stringify({
+            model: orModel,
+            input_audio: { data: wavB64, format },
+          }),
+        });
+        if (!orRes.ok) {
+          const errText = await orRes.text();
+          return res.status(502).json({ error: `OpenRouter STT error (${orRes.status}): ${errText.slice(0, 300)}` });
+        }
+        const orData = await orRes.json();
+        transcript = String(orData.text || orData.transcript || '').trim();
+      } else {
+        // Multimodal chat-completion audio transcription (Gemini Flash Lite, GPT Audio Mini, etc.)
+        const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${key}`,
+            'HTTP-Referer': 'https://dream-e.local',
+            'X-Title': 'Dream-E',
+          },
+          body: JSON.stringify({
+            model: orModel,
+            temperature: 0,
+            max_tokens: 2048,
+            messages: [{
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: 'Transcribe exactly what is spoken in this audio recording in its original spoken language. Output ONLY the exact transcribed text with no commentary, labels, or quotes. If no speech is audible, output: [no speech detected]',
+                },
+                {
+                  type: 'input_audio',
+                  input_audio: { data: wavB64, format },
+                },
+              ],
+            }],
+          }),
+        });
 
-      if (!orRes.ok) {
-        const errText = await orRes.text();
-        return res.status(502).json({ error: `OpenRouter ASR error (${orRes.status}): ${errText.slice(0, 300)}` });
+        if (!orRes.ok) {
+          const errText = await orRes.text();
+          return res.status(502).json({ error: `OpenRouter ASR error (${orRes.status}): ${errText.slice(0, 300)}` });
+        }
+        const orData = await orRes.json();
+        transcript = String(orData.choices?.[0]?.message?.content || '').trim();
       }
-      const orData = await orRes.json();
-      transcript = String(orData.choices?.[0]?.message?.content || '').trim();
 
     } else {
-      const key = rt.geminiKey || rt.asrApiKey;
+      const key = customKey || rt.geminiKey || rt.asrApiKey;
       if (!key) {
         return res.status(503).json({ error: 'Gemini API key not configured for ASR.' });
       }
@@ -1367,9 +1408,9 @@ router.post('/transcribe-audio', async (req, res) => {
     });
 
     if (!transcript || transcript === '[no speech detected]') {
-      return res.json({ transcript: '', noSpeech: true });
+      return res.json({ transcript: '', noSpeech: true, provider: asrProvider, model: asrModel });
     }
-    res.json({ transcript });
+    res.json({ transcript, provider: asrProvider, model: asrModel });
   } catch (err) {
     console.error('[AI:asr] Error:', err);
     res.status(500).json({ error: err.message || 'Transcription failed' });

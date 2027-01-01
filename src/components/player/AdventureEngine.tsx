@@ -3353,6 +3353,7 @@ export default function AdventureEngine() {
     const controller = new AbortController();
     storytellerAbortRef.current = () => controller.abort();
 
+    const writerCfg = useImageGenStore.getState().writer;
     authFetch('/api/v2/ai/storyteller-chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3361,6 +3362,9 @@ export default function AdventureEngine() {
         systemPrompt,
         gameContext,
         history: priorHistory,
+        providerOverride: writerCfg.provider || undefined,
+        modelOverride: writerCfg.model || undefined,
+        apiKeyOverride: writerCfg.apiKey?.trim() || undefined,
       }),
       signal: controller.signal,
     }).then(async (res) => {

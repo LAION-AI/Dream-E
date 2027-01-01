@@ -103,16 +103,70 @@ export interface TTSSettings {
   instruction: string;
 }
 
+export type ASRProvider = 'openrouter' | 'gemini';
+
 export interface ASRSettings {
   /** Whether ASR (voice input) is enabled */
   enabled: boolean;
 
-  /** Model name for speech-to-text (Gemini multimodal) */
+  /** ASR backend provider ('openrouter' | 'gemini') */
+  provider: ASRProvider;
+
+  /** Model name for speech-to-text (default: OpenRouter x-ai/grok-stt-2.0) */
   model: string;
+
+  /** Optional user-supplied OpenRouter / Gemini key for ASR (leave blank to use server default) */
+  apiKey: string;
 
   /** Selected microphone device ID (empty = system default) */
   deviceId: string;
 }
+
+export interface ASRModelPreset {
+  id: string;
+  provider: ASRProvider;
+  model: string;
+  label: string;
+  badge: string;
+}
+
+export const ASR_MODEL_PRESETS: ASRModelPreset[] = [
+  {
+    id: 'openrouter:x-ai/grok-stt-2.0',
+    provider: 'openrouter',
+    model: 'x-ai/grok-stt-2.0',
+    label: 'Grok STT 2.0 (OpenRouter)',
+    badge: 'Default · Ultra Fast ~0.5s',
+  },
+  {
+    id: 'openrouter:google/gemini-3.1-flash-lite',
+    provider: 'openrouter',
+    model: 'google/gemini-3.1-flash-lite',
+    label: 'Gemini 3.1 Flash Lite (OpenRouter)',
+    badge: 'Fast ~0.8s',
+  },
+  {
+    id: 'openrouter:google/gemini-3.5-flash-lite',
+    provider: 'openrouter',
+    model: 'google/gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite (OpenRouter)',
+    badge: 'Fast ~0.8s',
+  },
+  {
+    id: 'openrouter:openai/gpt-audio-mini',
+    provider: 'openrouter',
+    model: 'openai/gpt-audio-mini',
+    label: 'OpenAI GPT Audio Mini (OpenRouter)',
+    badge: '~0.9s',
+  },
+  {
+    id: 'gemini:gemini-2.5-flash-lite',
+    provider: 'gemini',
+    model: 'gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash Lite (Direct API)',
+    badge: 'Gemini Key',
+  },
+];
 
 /**
  * Top-level provider preset that auto-configures all AI settings at once.
@@ -486,7 +540,9 @@ You have direct live editing tools! When — and **ONLY when** — the player ex
 
 const DEFAULT_ASR: ASRSettings = {
   enabled: true,
-  model: 'google/gemini-3.1-flash-lite',
+  provider: 'openrouter',
+  model: 'x-ai/grok-stt-2.0',
+  apiKey: '',
   deviceId: '',
 };
 
@@ -621,8 +677,8 @@ export const useImageGenStore = create<AISettingsStore>()(
     }),
     {
       name: 'storyweaver-image-gen-settings',
-      // Version 17: Dialogue-first pacing (70-80%+ direct speech, zero repetitive micro-descriptions).
-      version: 17,
+      // Version 18: Default ASR switched to OpenRouter Grok STT 2.0 (x-ai/grok-stt-2.0) + per-user ASR provider/key.
+      version: 18,
       migrate: (persisted: any, version: number) => {
         if (version < 3 && persisted?.writer) {
           // Auto-upgrade system prompt if it lacks the new relevantEntityTraits
@@ -755,6 +811,18 @@ export const useImageGenStore = create<AISettingsStore>()(
             persisted.writer.systemPrompt = DEFAULT_WRITER_SYSTEM_PROMPT;
             persisted.writer.instruction = DEFAULT_WRITER_INSTRUCTION;
           }
+        }
+        if (version < 18) {
+          persisted.asr = {
+            enabled: persisted?.asr?.enabled ?? true,
+            provider: persisted?.asr?.provider || 'openrouter',
+            model:
+              !persisted?.asr?.model || persisted.asr.model === 'google/gemini-3.1-flash-lite'
+                ? 'x-ai/grok-stt-2.0'
+                : persisted.asr.model,
+            apiKey: persisted?.asr?.apiKey || '',
+            deviceId: persisted?.asr?.deviceId || '',
+          };
         }
         return persisted;
       },

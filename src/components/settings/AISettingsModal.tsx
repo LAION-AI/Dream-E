@@ -42,8 +42,11 @@ import {
 import {
   useImageGenStore,
   IMAGE_MODEL_PRESETS,
+  ASR_MODEL_PRESETS,
   DEFAULT_IMAGE_STYLE,
   type ImageGenProvider,
+  type WriterProvider,
+  type ASRProvider,
 } from '@/stores/useImageGenStore';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import { useProjectStore } from '@stores/useProjectStore';
@@ -96,23 +99,31 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Editable fields — initialize image provider/model/style from local persisted store so
-  // the user can ALWAYS pick & persist their image model immediately in the APK (even offline!)
+  // Editable fields — initialize writer, image & ASR from local persisted store so
+  // changes take effect IMMEDIATELY on mobile APK and browser!
+  const storeWriterProvider = useImageGenStore((s) => s.writer.provider);
+  const storeWriterModel = useImageGenStore((s) => s.writer.model);
   const storeImageProvider = useImageGenStore((s) => s.provider);
   const storeImageModel = useImageGenStore((s) => s.model);
   const storeDefaultImageStyle = useImageGenStore((s) => s.defaultImageStyle);
+  const storeAsrProvider = useImageGenStore((s) => s.asr.provider);
+  const storeAsrModel = useImageGenStore((s) => s.asr.model);
+  const storeAsrApiKey = useImageGenStore((s) => s.asr.apiKey);
   const updateImageSettings = useImageGenStore((s) => s.updateSettings);
+  const updateWriter = useImageGenStore((s) => s.updateWriter);
+  const updateASR = useImageGenStore((s) => s.updateASR);
 
-  const [llmProvider, setLlmProvider] = useState('antigravity');
-  const [llmModel, setLlmModel] = useState('gemini-helium-medium');
+  const [llmProvider, setLlmProvider] = useState<string>(storeWriterProvider || 'antigravity');
+  const [llmModel, setLlmModel] = useState<string>(storeWriterModel || 'gemini-helium-medium');
   const [imageProvider, setImageProvider] = useState<string>(storeImageProvider || 'openrouter');
   const [imageModel, setImageModel] = useState<string>(storeImageModel || 'google/gemini-3.1-flash-lite-image');
   const [ttsProvider, setTtsProvider] = useState('openrouter');
   const [ttsModel, setTtsModel] = useState('google/gemini-3.8-flash-lite-tts');
   const [ttsVoice, setTtsVoice] = useState(DEFAULT_NARRATOR_VOICE);
   const [previewingVoice, setPreviewingVoice] = useState(false);
-  const [asrProvider, setAsrProvider] = useState('openrouter');
-  const [asrModel, setAsrModel] = useState('google/gemini-3.1-flash-lite');
+  const [asrProvider, setAsrProvider] = useState<string>(storeAsrProvider || 'openrouter');
+  const [asrModel, setAsrModel] = useState<string>(storeAsrModel || 'x-ai/grok-stt-2.0');
+  const [asrApiKeyInput, setAsrApiKeyInput] = useState<string>(storeAsrApiKey || '');
   const [defaultImageStyle, setDefaultImageStyle] = useState(storeDefaultImageStyle || DEFAULT_IMAGE_STYLE);
   const [openrouterKeyInput, setOpenrouterKeyInput] = useState('');
   const [geminiKeyInput, setGeminiKeyInput] = useState('');
@@ -156,17 +167,18 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
         if (!cancelled && configRes.ok) {
           const data: ServerConfig = await configRes.json();
           setConfig(data);
-          setLlmProvider(data.llmProvider);
-          setLlmModel(data.llmModel);
-          // Respect user's locally selected image model if already chosen; otherwise use server default
+          // Respect user's locally selected writer / image / ASR settings; fall back to server defaults
           const curStore = useImageGenStore.getState();
+          setLlmProvider(curStore.writer.provider || data.llmProvider);
+          setLlmModel(curStore.writer.model || data.llmModel);
           setImageProvider(curStore.provider || data.imageProvider);
           setImageModel(curStore.model || data.imageModel);
           setTtsProvider(data.ttsProvider);
           setTtsModel(data.ttsModel);
           setTtsVoice(curStore.tts.voice || data.ttsVoice);
-          setAsrProvider(data.asrProvider);
-          setAsrModel(data.asrModel);
+          setAsrProvider(curStore.asr.provider || data.asrProvider || 'openrouter');
+          setAsrModel(curStore.asr.model || data.asrModel || 'x-ai/grok-stt-2.0');
+          setAsrApiKeyInput(curStore.asr.apiKey || '');
           setDefaultImageStyle(curStore.defaultImageStyle || data.defaultImageStyle || DEFAULT_IMAGE_STYLE);
         }
         if (!cancelled && meRes.ok) {
@@ -189,12 +201,22 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
     setError(null);
     setSaveMsg(null);
     try {
-      // ALWAYS persist locally on device/APK immediately so every image & voice call uses it right away!
+      // ALWAYS persist locally on device/APK immediately so Story Writer, Image,
+      // TTS, and ASR models take effect on the very next turn!
+      updateWriter({
+        provider: llmProvider as WriterProvider,
+        model: llmModel,
+      });
       updateImageSettings({
         provider: imageProvider as ImageGenProvider,
         model: imageModel,
       });
       updateTTS({ voice: ttsVoice, model: ttsModel });
+      updateASR({
+        provider: asrProvider as ASRProvider,
+        model: asrModel,
+        apiKey: asrApiKeyInput.trim(),
+      });
       setStoreImageStyle(defaultImageStyle);
 
       if (isAdmin) {
@@ -255,10 +277,17 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
     : [
         { id: 'gemini-helium-low', name: 'Gemini Helium (Low — Ultra Fast)', provider: 'Antigravity' },
         { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium — Fast)', provider: 'Antigravity' },
+        { id: 'gemini-helium-high', name: 'Gemini Helium (High)', provider: 'Antigravity' },
+        { id: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)', provider: 'Antigravity' },
+        { id: 'gemini-4-hydrogen-low', name: 'Gemini 4 Hydrogen (Low)', provider: 'Antigravity' },
         { id: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)', provider: 'Antigravity' },
         { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)', provider: 'Antigravity' },
+        { id: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)', provider: 'Antigravity' },
         { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)', provider: 'Antigravity' },
+        { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)', provider: 'Antigravity' },
+        { id: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)', provider: 'Antigravity' },
         { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)', provider: 'Antigravity' },
+        { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)', provider: 'Antigravity' },
       ];
 
   const voices = config?.voices?.length
@@ -636,17 +665,20 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                   <label className="block text-xs text-gray-400 mb-1">Provider</label>
                   <select
                     value={llmProvider}
-                    disabled={!isAdmin}
                     onChange={(e) => {
-                      const p = e.target.value;
+                      const p = e.target.value as WriterProvider;
+                      const nextModel =
+                        p === 'antigravity' ? 'gemini-helium-medium'
+                          : p === 'openrouter' ? 'google/gemini-2.5-flash'
+                            : 'gemini-2.5-flash';
                       setLlmProvider(p);
-                      if (p === 'antigravity') setLlmModel('gemini-helium-medium');
-                      else if (p === 'openrouter') setLlmModel('google/gemini-2.5-flash');
-                      else if (p === 'gemini') setLlmModel('gemini-2.5-flash');
+                      setLlmModel(nextModel);
+                      updateWriter({ provider: p, model: nextModel });
+                      setSaveMsg(`Story Writer switched to ${p} / ${nextModel}.`);
                     }}
                     className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
                   >
-                    <option value="antigravity">Antigravity Subscription (Helium / Hydrogen / Neon)</option>
+                    <option value="antigravity">Antigravity Subscription (Helium / Hydrogen / Carbon / Neon)</option>
                     <option value="openrouter">OpenRouter</option>
                     <option value="gemini">Google Gemini API (Direct)</option>
                   </select>
@@ -657,20 +689,30 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                   {llmProvider === 'antigravity' ? (
                     <select
                       value={llmModel}
-                      disabled={!isAdmin}
-                      onChange={(e) => setLlmModel(e.target.value)}
+                      onChange={(e) => {
+                        const m = e.target.value;
+                        setLlmModel(m);
+                        updateWriter({ provider: 'antigravity', model: m });
+                        setSaveMsg(`Story Writer switched to ${m}.`);
+                      }}
                       className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white"
                     >
                       {agyModels.map((m) => (
                         <option key={m.id} value={m.id}>{m.name} ({m.id})</option>
                       ))}
+                      {!agyModels.some((m) => m.id === llmModel) && (
+                        <option value={llmModel}>{llmModel}</option>
+                      )}
                     </select>
                   ) : (
                     <input
                       type="text"
                       value={llmModel}
-                      disabled={!isAdmin}
-                      onChange={(e) => setLlmModel(e.target.value)}
+                      onChange={(e) => {
+                        const m = e.target.value;
+                        setLlmModel(m);
+                        updateWriter({ provider: llmProvider as WriterProvider, model: m });
+                      }}
                       className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-2 text-xs text-white font-mono"
                     />
                   )}
@@ -779,35 +821,106 @@ export function AISettingsModal({ isOpen, onClose }: AISettingsModalProps) {
                     <Mic size={16} className="text-amber-400" />
                     <h3 className="text-sm font-semibold text-white">Speech Input (ASR)</h3>
                   </div>
-                  <StatusBadge active={!!config?.hasAsrKey} label={config?.hasAsrKey ? 'Ready' : 'No Key'} />
+                  <StatusBadge
+                    active={!!(asrApiKeyInput.trim() || config?.hasAsrKey)}
+                    label={asrApiKeyInput.trim() ? 'Custom Key' : config?.hasAsrKey ? 'Ready' : 'No Key'}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Quick ASR Preset</label>
+                  <select
+                    value={
+                      ASR_MODEL_PRESETS.some((p) => p.provider === asrProvider && p.model === asrModel)
+                        ? `${asrProvider}:${asrModel}`
+                        : '__custom__'
+                    }
+                    onChange={(e) => {
+                      const preset = ASR_MODEL_PRESETS.find((p) => p.id === e.target.value);
+                      if (preset) {
+                        setAsrProvider(preset.provider);
+                        setAsrModel(preset.model);
+                        updateASR({ provider: preset.provider, model: preset.model });
+                        setSaveMsg(`Switched ASR to ${preset.label} (${preset.badge}).`);
+                      }
+                    }}
+                    className="w-full bg-editor-surface border border-amber-500/40 rounded-lg px-2.5 py-1.5 text-xs text-white font-medium"
+                  >
+                    {ASR_MODEL_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label} — {p.badge}
+                      </option>
+                    ))}
+                    {!ASR_MODEL_PRESETS.some((p) => p.provider === asrProvider && p.model === asrModel) && (
+                      <option value="__custom__">Custom: {asrProvider} / {asrModel}</option>
+                    )}
+                  </select>
                 </div>
 
                 <div>
                   <label className="block text-xs text-gray-400 mb-1">ASR Provider</label>
                   <select
                     value={asrProvider}
-                    disabled={!isAdmin}
                     onChange={(e) => {
-                      const p = e.target.value;
+                      const p = e.target.value as ASRProvider;
+                      const nextModel = p === 'openrouter' ? 'x-ai/grok-stt-2.0' : 'gemini-2.5-flash-lite';
                       setAsrProvider(p);
-                      setAsrModel(p === 'openrouter' ? 'google/gemini-3.1-flash-lite' : 'gemini-2.5-flash-lite');
+                      setAsrModel(nextModel);
+                      updateASR({ provider: p, model: nextModel });
+                      setSaveMsg(`ASR provider set to ${p} (${nextModel}).`);
                     }}
                     className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white"
                   >
-                    <option value="openrouter">OpenRouter (Gemini 3.1 Flash Lite)</option>
+                    <option value="openrouter">OpenRouter (Grok STT 2.0 / Gemini / GPT Audio)</option>
                     <option value="gemini">Google Gemini API (Direct)</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-xs text-gray-400 mb-1">ASR Model</label>
+                  <label className="block text-xs text-gray-400 mb-1">ASR Model ID</label>
                   <input
                     type="text"
                     value={asrModel}
-                    disabled={!isAdmin}
-                    onChange={(e) => setAsrModel(e.target.value)}
+                    onChange={(e) => {
+                      setAsrModel(e.target.value);
+                      updateASR({ provider: asrProvider as ASRProvider, model: e.target.value });
+                    }}
+                    placeholder="x-ai/grok-stt-2.0"
                     className="w-full bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">
+                    Custom {asrProvider === 'openrouter' ? 'OpenRouter' : 'Gemini'} Key for ASR{' '}
+                    <span className="text-gray-500">(optional — leave blank for server default)</span>
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="password"
+                      value={asrApiKeyInput}
+                      onChange={(e) => {
+                        setAsrApiKeyInput(e.target.value);
+                        updateASR({ apiKey: e.target.value.trim() });
+                      }}
+                      placeholder={asrProvider === 'openrouter' ? 'sk-or-v1-... (uses default if blank)' : 'AIza... (uses default if blank)'}
+                      className="flex-1 bg-editor-surface border border-editor-border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                    />
+                    {asrApiKeyInput && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAsrApiKeyInput('');
+                          updateASR({ apiKey: '' });
+                          setSaveMsg('Cleared custom ASR key — using server default.');
+                        }}
+                        className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] text-gray-300"
+                        title="Use server default key"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
                 </div>
               </section>
             </div>

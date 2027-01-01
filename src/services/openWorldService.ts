@@ -665,10 +665,10 @@ async function streamOpenWorldResponse(
   extractField?: string,
   onFieldComplete?: (completedText: string) => void
 ): Promise<string> {
-  // Use the server-side /api/v2/ai/open-world endpoint which reads
-  // LLM config (provider, model, API key) from admin_config.
-  // Entity reference images and user-uploaded images are passed to the server
-  // for Gemini-compatible providers that support multimodal input.
+  // Use the server-side /api/v2/ai/open-world endpoint, forwarding the player's
+  // selected Story Writer provider & model so switching models in Settings
+  // (e.g. Carbon Medium, Hydrogen, Neon, Helium, OpenRouter) takes effect immediately.
+  const writerCfg = useImageGenStore.getState().writer;
   const res = await authFetch('/api/v2/ai/open-world', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -677,6 +677,9 @@ async function streamOpenWorldResponse(
       userMessage,
       entityRefImages,
       userUploadedImages,
+      providerOverride: writerCfg.provider || undefined,
+      modelOverride: writerCfg.model || undefined,
+      apiKeyOverride: writerCfg.apiKey?.trim() || undefined,
     }),
     signal,
   });
@@ -709,7 +712,9 @@ async function streamOpenWorldResponse(
       } catch {
         continue;
       }
-      if (parsed.type === 'text') {
+      if (parsed.type === 'meta' && parsed.model) {
+        console.log(`[OpenWorld] Server confirmed model: ${parsed.provider || 'default'}/${parsed.model}`);
+      } else if (parsed.type === 'text') {
         fullText += parsed.text;
         if (extractField) {
           const extracted = extractStreamingJsonString(fullText, extractField);

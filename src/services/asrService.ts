@@ -11,6 +11,7 @@
  */
 
 import { authFetch } from '@services/authService';
+import { useImageGenStore } from '@/stores/useImageGenStore';
 
 export function blobToRawBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -28,18 +29,22 @@ export function blobToRawBase64(blob: Blob): Promise<string> {
 export async function transcribeAudioBlob(
   blob: Blob,
   mimeType = 'audio/webm'
-): Promise<{ transcript: string; noSpeech?: boolean; error?: string }> {
+): Promise<{ transcript: string; noSpeech?: boolean; error?: string; provider?: string; model?: string }> {
   try {
     if (blob.size < 100) {
       return { transcript: '', noSpeech: true };
     }
     const base64 = await blobToRawBase64(blob);
+    const asrCfg = useImageGenStore.getState().asr;
     const res = await authFetch('/api/v2/ai/transcribe-audio', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         audioData: base64,
         mimeType: mimeType.split(';')[0] || 'audio/webm',
+        providerOverride: asrCfg?.provider || 'openrouter',
+        modelOverride: asrCfg?.model || 'x-ai/grok-stt-2.0',
+        apiKeyOverride: asrCfg?.apiKey?.trim() || undefined,
       }),
     });
 
@@ -48,9 +53,13 @@ export async function transcribeAudioBlob(
       return { transcript: '', error: data.error || `ASR error (${res.status})` };
     }
     if (data.noSpeech || !data.transcript) {
-      return { transcript: '', noSpeech: true };
+      return { transcript: '', noSpeech: true, provider: data.provider, model: data.model };
     }
-    return { transcript: String(data.transcript).trim() };
+    return {
+      transcript: String(data.transcript).trim(),
+      provider: data.provider,
+      model: data.model,
+    };
   } catch (err) {
     return {
       transcript: '',
